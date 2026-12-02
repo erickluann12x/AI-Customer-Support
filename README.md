@@ -15,6 +15,6 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip check
 ```
 
-The `dev` group adds Pytest and HTTPX. To install the project with only production dependencies, run `.\.venv\Scripts\python.exe -m pip install .` from the same directory.
+The `dev` group adds Pytest. To install the project with only production dependencies, run `.\.venv\Scripts\python.exe -m pip install .` from the same directory.
 
 On macOS and Linux, use `python3.14 -m venv .venv` and run the pip commands with `.venv/bin/python`.

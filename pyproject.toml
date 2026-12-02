@@ -10,18 +10,20 @@ readme = "README.md"
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "fastapi==0.165.0",
+    "httpx==0.29.0",
+    "openai==2.54.0",
     "pydantic==2.14.4",
+    "python-dotenv==1.2.4",
     "uvicorn==0.55.0",
 ]
 
 [dependency-groups]
 dev = [
     "pytest==9.2.0",
-    "httpx==0.29.0",
 ]
 
 [tool.setuptools]
-packages = ["app", "app.routers", "app.schemas", "app.services"]
+packages = ["app", "app.providers", "app.routers", "app.schemas", "app.services"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
