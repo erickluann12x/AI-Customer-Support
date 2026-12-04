@@ -47,6 +47,12 @@ def test_generate_response_sends_configured_request() -> None:
         assert "mesmo que o cliente informe o número do pedido" in system_prompt
         assert "Não peça números de pedido nem dados pessoais" in system_prompt
         assert "sem inventar canais ou dados de contato" in system_prompt
+        assert (
+            "Você não pode navegar na internet nem localizar ou verificar sites, links, "
+            "dados de contato ou canais de atendimento específicos de lojas."
+        ) in system_prompt
+        assert "Explique como o próprio cliente pode encontrar esse canal." in system_prompt
+        assert "Não ofereça pesquisar, localizar ou verificar links" in system_prompt
         return httpx.Response(
             200,
             json={

@@ -20,3 +20,7 @@ class SupportRequest(BaseModel):
 
 class SupportResponse(BaseModel):
     response: str
+
+
+class SupportUnavailableResponse(BaseModel):
+    detail: str

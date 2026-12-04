@@ -1,14 +1,25 @@
+from unittest.mock import Mock
+
+import pytest
 from fastapi.testclient import TestClient
 
+from app import dependencies
 from app.main import app
 
 
-def test_health_check() -> None:
+def test_health_check_without_provider_or_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    load_settings = Mock(side_effect=AssertionError("health must not load provider settings"))
+    provider = Mock(side_effect=AssertionError("health must not instantiate a provider"))
+    monkeypatch.setattr(dependencies, "load_settings", load_settings)
+    monkeypatch.setattr(dependencies, "OllamaProvider", provider)
+
     with TestClient(app) as client:
         response = client.get("/health")
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+    load_settings.assert_not_called()
+    provider.assert_not_called()
 
 
 def test_health_response_contract_in_openapi() -> None:
