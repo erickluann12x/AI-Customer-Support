@@ -18,3 +18,10 @@ python -m venv .venv
 The `dev` group adds Pytest. To install the project with only production dependencies, run `.\.venv\Scripts\python.exe -m pip install .` from the same directory.
 
 On macOS and Linux, use `python3.14 -m venv .venv` and run the pip commands with `.venv/bin/python`.
+
+## Tool calling
+
+The customer support endpoint uses the text-only provider contract and its existing system prompt.
+When the orchestration layer enables tools for this endpoint, update the system prompt to describe
+exactly which tools are available and what their results can establish. Order lookup currently uses
+synthetic demonstration data.

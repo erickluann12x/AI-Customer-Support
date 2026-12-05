@@ -23,7 +23,7 @@ dev = [
 ]
 
 [tool.setuptools]
-packages = ["app", "app.providers", "app.routers", "app.schemas", "app.services"]
+packages = ["app", "app.providers", "app.routers", "app.schemas", "app.services", "app.tools"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

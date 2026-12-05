@@ -1,9 +1,18 @@
+from collections.abc import Sequence
 from contextlib import nullcontext
+from json import dumps
+from math import isfinite
 
 import httpx
 
 from app.config import Settings
-from app.providers.llm_provider import LLMProviderError
+from app.providers.llm_provider import (
+    ChatMessage,
+    ChatResponse,
+    JsonObject,
+    LLMProviderError,
+    ToolCall,
+)
 
 SYSTEM_PROMPT = (
     "Responda em português do Brasil. Seja educado, conciso e prestativo. "
@@ -47,14 +56,20 @@ class OllamaProvider:
         self._client = client
 
     def generate_response(self, message: str) -> str:
+        messages = (ChatMessage("system", SYSTEM_PROMPT), ChatMessage("user", message))
+        response = self.chat(messages)
+        if response.tool_calls:
+            raise OllamaResponseError("Ollama returned tool calls for a text-only request.")
+        return response.content.strip()
+
+    def chat(
+        self, messages: Sequence[ChatMessage], tools: Sequence[JsonObject] | None = None
+    ) -> ChatResponse:
         settings = self._settings
         url = f"{str(settings.ollama_base_url).rstrip('/')}/api/chat"
-        payload = {
+        payload: JsonObject = {
             "model": settings.ollama_model,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": message},
-            ],
+            "messages": [_serialize_message(message) for message in messages],
             "stream": False,
             "think": False,
             "options": {
@@ -63,6 +78,9 @@ class OllamaProvider:
                 "temperature": settings.ollama_temperature,
             },
         }
+        if tools is not None:
+            payload["tools"] = list(tools)
+
         client_context = (
             nullcontext(self._client) if self._client is not None else httpx.Client(trust_env=False)
         )
@@ -81,19 +99,97 @@ class OllamaProvider:
             raise OllamaHTTPError("Ollama returned an invalid HTTP response.") from None
 
         try:
-            data = response.json()
-        except ValueError:
+            data = response.json(parse_float=_parse_finite_float, parse_constant=_parse_finite_float)
+        except (ValueError, RecursionError):
             raise OllamaResponseError("Ollama returned an invalid JSON response.") from None
+        return _parse_chat_response(data)
 
-        if isinstance(data, dict) and (
-            data.get("done") is False or data.get("done_reason") == "length"
-        ):
-            raise OllamaResponseError("Ollama returned an incomplete response.")
 
-        reply = data.get("message") if isinstance(data, dict) else None
-        content = reply.get("content") if isinstance(reply, dict) else None
-        if not isinstance(content, str) or not content.strip():
-            raise OllamaResponseError("Ollama returned no usable message content.")
-        if "<think>" in content or "</think>" in content:
-            raise OllamaResponseError("Ollama returned thinking markup in the message content.")
-        return content.strip()
+def _serialize_message(message: ChatMessage) -> JsonObject:
+    if message.role == "tool":
+        if not message.tool_name:
+            raise ValueError("A tool result must include its tool name.")
+        result: JsonObject = {
+            "role": "tool",
+            "tool_name": message.tool_name,
+            "content": dumps(message.content, ensure_ascii=False, allow_nan=False),
+        }
+        if message.tool_call_id is not None:
+            result["tool_call_id"] = message.tool_call_id
+        return result
+
+    if not isinstance(message.content, str):
+        raise ValueError("A conversation message must contain text.")
+    result = {"role": message.role, "content": message.content}
+    if message.role == "assistant" and message.tool_calls:
+        result["tool_calls"] = [_serialize_tool_call(call) for call in message.tool_calls]
+    return result
+
+
+def _serialize_tool_call(call: ToolCall) -> JsonObject:
+    function: JsonObject = {"name": call.name, "arguments": call.arguments}
+    if call.index is not None:
+        function["index"] = call.index
+    result: JsonObject = {"function": function}
+    if call.id is not None:
+        result["id"] = call.id
+    return result
+
+
+def _parse_finite_float(value: str) -> float:
+    number = float(value)
+    if not isfinite(number):
+        raise ValueError("Non-finite JSON number.")
+    return number
+
+
+def _parse_chat_response(data: object) -> ChatResponse:
+    if not isinstance(data, dict):
+        raise OllamaResponseError("Ollama returned an invalid chat response.")
+    done = data.get("done", True)
+    done_reason = data.get("done_reason", "")
+    if done is False or done_reason == "length":
+        raise OllamaResponseError("Ollama returned an incomplete response.")
+    if not isinstance(done, bool) or not isinstance(done_reason, str):
+        raise OllamaResponseError("Ollama returned invalid completion metadata.")
+
+    reply = data.get("message")
+    if not isinstance(reply, dict) or reply.get("role", "assistant") != "assistant":
+        raise OllamaResponseError("Ollama returned an invalid assistant message.")
+    content = reply.get("content")
+    if not isinstance(content, str):
+        raise OllamaResponseError("Ollama returned invalid message content.")
+    visible_text = content.lower()
+    if "<think>" in visible_text or "</think>" in visible_text:
+        raise OllamaResponseError("Ollama returned thinking markup in the message content.")
+
+    calls = reply.get("tool_calls", [])
+    if not isinstance(calls, list):
+        raise OllamaResponseError("Ollama returned an invalid tool call list.")
+    tool_calls = tuple(_parse_tool_call(call) for call in calls)
+    if not content.strip() and not tool_calls:
+        raise OllamaResponseError("Ollama returned no usable message content or tool calls.")
+    return ChatResponse(content, tool_calls)
+
+
+def _parse_tool_call(call: object) -> ToolCall:
+    if not isinstance(call, dict) or call.get("type", "function") != "function":
+        raise OllamaResponseError("Ollama returned an invalid tool call.")
+    function = call.get("function")
+    if not isinstance(function, dict):
+        raise OllamaResponseError("Ollama returned an invalid tool call function.")
+
+    name = function.get("name")
+    if not isinstance(name, str) or not name or any(char.isspace() for char in name):
+        raise OllamaResponseError("Ollama returned an invalid tool function name.")
+    arguments = function.get("arguments")
+    if not isinstance(arguments, dict):
+        raise OllamaResponseError("Ollama returned invalid tool call arguments.")
+
+    index = function.get("index")
+    if "index" in function and (type(index) is not int or index < 0):
+        raise OllamaResponseError("Ollama returned an invalid tool call index.")
+    call_id = call.get("id")
+    if "id" in call and (not isinstance(call_id, str) or not call_id.strip()):
+        raise OllamaResponseError("Ollama returned an invalid tool call ID.")
+    return ToolCall(name, arguments, index=index, id=call_id)
