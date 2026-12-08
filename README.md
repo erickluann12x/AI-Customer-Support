@@ -21,7 +21,12 @@ On macOS and Linux, use `python3.14 -m venv .venv` and run the pip commands with
 
 ## Tool calling
 
+`ToolCallingOrchestrator` runs a synchronous conversation with a structured chat provider and the
+allowlisted tool registry. Each run defaults to three provider calls and two tool attempts. Order
+lookup uses synthetic demonstration data.
+
 The customer support endpoint uses the text-only provider contract and its existing system prompt.
-When the orchestration layer enables tools for this endpoint, update the system prompt to describe
-exactly which tools are available and what their results can establish. Order lookup currently uses
-synthetic demonstration data.
+Before enabling tools for the endpoint, adapt the prompt to describe each available tool and what
+its results can establish. The model can misstate a successful tool result. Before production use,
+add behavioral evaluations and grounding controls that check customer-facing claims against the
+tool results.
