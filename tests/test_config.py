@@ -22,6 +22,7 @@ def isolate_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         "OLLAMA_MAX_OUTPUT_TOKENS",
         "OLLAMA_CONTEXT_WINDOW",
         "OLLAMA_TEMPERATURE",
+        "SUPPORT_TOOL_CALLING_ENABLED",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -45,6 +46,32 @@ def test_load_settings_uses_ollama_defaults() -> None:
     assert settings.ollama_max_output_tokens == 300
     assert settings.ollama_context_window == 4096
     assert settings.ollama_temperature == 0.3
+
+
+def test_load_settings_disables_tool_calling_by_default() -> None:
+    assert load_settings().support_tool_calling_enabled is False
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [("true", True), ("false", False), ("1", True), ("0", False)]
+)
+def test_load_settings_parses_tool_calling_flag(
+    monkeypatch: pytest.MonkeyPatch, value: str, expected: bool
+) -> None:
+    monkeypatch.setenv("SUPPORT_TOOL_CALLING_ENABLED", value)
+
+    assert load_settings().support_tool_calling_enabled is expected
+
+
+def test_tool_calling_flag_uses_process_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    env_file = Path("settings.env")
+    env_file.write_text("SUPPORT_TOOL_CALLING_ENABLED=true\n", encoding="utf-8")
+
+    assert load_settings(env_file).support_tool_calling_enabled is True
+
+    monkeypatch.setenv("SUPPORT_TOOL_CALLING_ENABLED", "false")
+
+    assert load_settings(env_file).support_tool_calling_enabled is False
 
 
 def test_load_settings_overrides_ollama_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -125,6 +152,8 @@ def test_load_settings_reads_local_file_without_exporting_values() -> None:
         ("OLLAMA_CONTEXT_WINDOW", "0"),
         ("OLLAMA_TEMPERATURE", "nan"),
         ("OLLAMA_TEMPERATURE", "-0.5"),
+        ("SUPPORT_TOOL_CALLING_ENABLED", "maybe"),
+        ("SUPPORT_TOOL_CALLING_ENABLED", ""),
     ],
 )
 def test_load_settings_rejects_invalid_values(

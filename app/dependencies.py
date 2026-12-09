@@ -1,7 +1,14 @@
 from app.config import load_settings
 from app.providers.ollama_provider import OllamaProvider
 from app.services.support_service import SupportService
+from app.services.tool_calling_orchestrator import ToolCallingOrchestrator
+from app.services.tool_calling_support_adapter import ToolCallingSupportAdapter
 
 
 def get_support_service() -> SupportService:
-    return SupportService(OllamaProvider(load_settings()))
+    settings = load_settings()
+    provider = OllamaProvider(settings)
+    if settings.support_tool_calling_enabled:
+        orchestrator = ToolCallingOrchestrator(provider)
+        return SupportService(ToolCallingSupportAdapter(orchestrator))
+    return SupportService(provider)

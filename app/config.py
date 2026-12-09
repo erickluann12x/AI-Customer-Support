@@ -22,6 +22,8 @@ class Settings(BaseModel):
     ollama_context_window: int = Field(default=4096, gt=0)
     ollama_temperature: float = Field(default=0.3, ge=0, allow_inf_nan=False)
 
+    support_tool_calling_enabled: bool = False
+
     @field_validator("ollama_base_url")
     @classmethod
     def validate_ollama_base_url(cls, value: HttpUrl) -> HttpUrl:
@@ -42,7 +44,7 @@ class Settings(BaseModel):
 
 
 def load_settings(env_file: Path = Path(".env")) -> Settings:
-    """Load provider settings, giving process variables precedence over the local file."""
+    """Load settings, giving process variables precedence over the local file."""
     file_values = dotenv_values(env_file, interpolate=False)
     values: dict[str, str] = {}
     for field_name in Settings.model_fields:

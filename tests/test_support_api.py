@@ -12,6 +12,7 @@ from app.dependencies import get_support_service
 from app.main import app
 from app.providers.llm_provider import LLMProvider, LLMProviderError
 from app.providers.ollama_provider import (
+    SYSTEM_PROMPT,
     OllamaConnectionError,
     OllamaHTTPError,
     OllamaProvider,
@@ -79,11 +80,20 @@ def test_send_message_rejects_invalid_request(payload: dict[str, object], provid
     provider.generate_response.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "tool_calling_settings",
+    [
+        pytest.param({}, id="default"),
+        pytest.param({"SUPPORT_TOOL_CALLING_ENABLED": "false"}, id="explicitly-disabled"),
+    ],
+)
 def test_send_message_uses_ollama_dependency_without_openai_key(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    tool_calling_settings: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(config, "environ", {"OLLAMA_MODEL": "qwen3:4b-instruct"})
+    monkeypatch.setattr(
+        config, "environ", {"OLLAMA_MODEL": "qwen3:4b-instruct", **tool_calling_settings}
+    )
     transport_handler = Mock(
         return_value=httpx.Response(
             200, json={"message": {"content": "Como posso ajudar?"}, "done": True}
@@ -107,7 +117,11 @@ def test_send_message_uses_ollama_dependency_without_openai_key(
     assert str(request.url) == "http://127.0.0.1:11434/api/chat"
     payload = json.loads(request.content)
     assert payload["model"] == "qwen3:4b-instruct"
-    assert payload["messages"][-1] == {"role": "user", "content": "Olá!"}
+    assert payload["messages"] == [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": "Olá!"},
+    ]
+    assert "tools" not in payload
 
 
 @pytest.mark.parametrize(
@@ -166,3 +180,16 @@ def test_support_unavailable_response_contract_in_openapi() -> None:
     schema = openapi["components"]["schemas"][schema_name]
     assert schema["required"] == ["detail"]
     assert schema["properties"]["detail"]["type"] == "string"
+
+
+def test_support_success_response_contract_in_openapi() -> None:
+    with TestClient(app) as client:
+        openapi = client.get("/openapi.json").json()
+
+    responses = openapi["paths"]["/support/message"]["post"]["responses"]
+    schema_ref = responses["200"]["content"]["application/json"]["schema"]["$ref"]
+    schema_name = schema_ref.rsplit("/", 1)[-1]
+    schema = openapi["components"]["schemas"][schema_name]
+    assert schema["required"] == ["response"]
+    assert set(schema["properties"]) == {"response"}
+    assert schema["properties"]["response"]["type"] == "string"

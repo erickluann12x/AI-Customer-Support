@@ -6,6 +6,7 @@ from app.dependencies import get_support_service
 from app.providers.llm_provider import LLMProviderError
 from app.schemas.support import SupportRequest, SupportResponse, SupportUnavailableResponse
 from app.services.support_service import SupportService
+from app.services.tool_calling_orchestrator import ToolCallingError
 
 router = APIRouter(prefix="/support", tags=["Support"])
 
@@ -27,7 +28,7 @@ def send_message(
 ) -> SupportResponse:
     try:
         response = support_service.process_message(request.message)
-    except LLMProviderError:
+    except (LLMProviderError, ToolCallingError):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="O atendimento está temporariamente indisponível. Tente novamente mais tarde.",
