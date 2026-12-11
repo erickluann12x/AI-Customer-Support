@@ -10,8 +10,10 @@ from app.providers.llm_provider import ChatMessage, ChatProvider, ChatResponse, 
 from app.providers.ollama_provider import OllamaProvider, OllamaResponseError
 from app.tools import registry
 
+pytestmark = pytest.mark.anyio
 
-def test_chat_sends_tool_definitions_and_returns_text() -> None:
+
+async def test_chat_sends_tool_definitions_and_returns_text() -> None:
     tools = registry.get_tool_definitions()
     settings = Settings(ollama_model="custom:tag")
 
@@ -32,13 +34,13 @@ def test_chat_sends_tool_definitions_and_returns_text() -> None:
         }
         return httpx.Response(200, json={"message": {"role": "assistant", "content": "Olá!"}})
 
-    with httpx.Client(transport=httpx.MockTransport(handle_request)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_request)) as client:
         provider: ChatProvider = OllamaProvider(settings, client)
-        assert provider.chat([ChatMessage("user", "Olá")], tools) == ChatResponse("Olá!")
+        assert await provider.chat([ChatMessage("user", "Olá")], tools) == ChatResponse("Olá!")
 
 
 @pytest.mark.parametrize("content", ["", "  Vou consultar o pedido.  "])
-def test_chat_parses_tool_calls_without_executing_or_validating_tool_arguments(
+async def test_chat_parses_tool_calls_without_executing_or_validating_tool_arguments(
     content: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     execute_tool = Mock()
@@ -61,8 +63,8 @@ def test_chat_parses_tool_calls_without_executing_or_validating_tool_arguments(
             },
         )
 
-    with httpx.Client(transport=httpx.MockTransport(handle_request)) as client:
-        response = OllamaProvider(Settings(), client).chat(
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_request)) as client:
+        response = await OllamaProvider(Settings(), client).chat(
             [ChatMessage("user", "Consulte o pedido.")], registry.get_tool_definitions()
         )
 
@@ -73,7 +75,7 @@ def test_chat_parses_tool_calls_without_executing_or_validating_tool_arguments(
     execute_tool.assert_not_called()
 
 
-def test_chat_replays_assistant_calls_and_serializes_tool_results_without_mutation() -> None:
+async def test_chat_replays_assistant_calls_and_serializes_tool_results_without_mutation() -> None:
     tools = registry.get_tool_definitions()
     original_tools = deepcopy(tools)
     sent: list[JsonObject] = []
@@ -94,9 +96,9 @@ def test_chat_replays_assistant_calls_and_serializes_tool_results_without_mutati
         return httpx.Response(200, json={"message": {"content": "Consulta concluída."}})
 
     messages = [ChatMessage("system", "Use dados sintéticos."), ChatMessage("user", "Consulte.")]
-    with httpx.Client(transport=httpx.MockTransport(handle_request)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_request)) as client:
         provider = OllamaProvider(Settings(), client)
-        reply = provider.chat(messages, tools)
+        reply = await provider.chat(messages, tools)
         assert reply.tool_calls == (
             ToolCall("get_order_status", {"order_id": 456}, index=0, id="call-456"),
             ToolCall("get_order_status", {"order_id": 999}, index=1),
@@ -116,7 +118,7 @@ def test_chat_replays_assistant_calls_and_serializes_tool_results_without_mutati
         ]
         original_history = deepcopy(history)
 
-        assert provider.chat(history, tools) == ChatResponse("Consulta concluída.")
+        assert await provider.chat(history, tools) == ChatResponse("Consulta concluída.")
 
     assert tools == original_tools
     assert history == original_history
@@ -171,15 +173,15 @@ def test_chat_replays_assistant_calls_and_serializes_tool_results_without_mutati
         ),
     ],
 )
-def test_chat_rejects_malformed_tool_calls_even_with_text(calls: object) -> None:
+async def test_chat_rejects_malformed_tool_calls_even_with_text(calls: object) -> None:
     def handle_request(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200, json={"message": {"content": "Texto válido.", "tool_calls": calls}}
         )
 
-    with httpx.Client(transport=httpx.MockTransport(handle_request)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_request)) as client:
         with pytest.raises(OllamaResponseError):
-            OllamaProvider(Settings(), client).chat([ChatMessage("user", "Olá")])
+            await OllamaProvider(Settings(), client).chat([ChatMessage("user", "Olá")])
 
 
 @pytest.mark.parametrize(
@@ -190,7 +192,7 @@ def test_chat_rejects_malformed_tool_calls_even_with_text(calls: object) -> None
         pytest.param("<THINK>internal</THINK>", {"done": True}, id="thinking-markup"),
     ],
 )
-def test_chat_rejects_incomplete_or_hidden_text_responses_even_with_tool_calls(
+async def test_chat_rejects_incomplete_or_hidden_text_responses_even_with_tool_calls(
     content: str, completion: JsonObject
 ) -> None:
     def handle_request(request: httpx.Request) -> httpx.Response:
@@ -205,22 +207,22 @@ def test_chat_rejects_incomplete_or_hidden_text_responses_even_with_tool_calls(
             },
         )
 
-    with httpx.Client(transport=httpx.MockTransport(handle_request)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_request)) as client:
         with pytest.raises(OllamaResponseError):
-            OllamaProvider(Settings(), client).chat([ChatMessage("user", "Olá")])
+            await OllamaProvider(Settings(), client).chat([ChatMessage("user", "Olá")])
 
 
-def test_chat_rejects_non_json_numbers() -> None:
+async def test_chat_rejects_non_json_numbers() -> None:
     def handle_request(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b'{"message": {"content": "Hello", "extra": NaN}}')
 
-    with httpx.Client(transport=httpx.MockTransport(handle_request)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_request)) as client:
         with pytest.raises(OllamaResponseError, match="invalid JSON"):
-            OllamaProvider(Settings(), client).chat([ChatMessage("user", "Olá")])
+            await OllamaProvider(Settings(), client).chat([ChatMessage("user", "Olá")])
 
 
 @pytest.mark.parametrize("content", ["", "Vou consultar o pedido."])
-def test_generate_response_rejects_unexpected_tool_calls(content: str) -> None:
+async def test_generate_response_rejects_unexpected_tool_calls(content: str) -> None:
     def handle_request(request: httpx.Request) -> httpx.Response:
         assert "tools" not in json.loads(request.content)
         return httpx.Response(
@@ -233,6 +235,6 @@ def test_generate_response_rejects_unexpected_tool_calls(content: str) -> None:
             },
         )
 
-    with httpx.Client(transport=httpx.MockTransport(handle_request)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_request)) as client:
         with pytest.raises(OllamaResponseError, match="text-only request"):
-            OllamaProvider(Settings(), client).generate_response("Olá")
+            await OllamaProvider(Settings(), client).generate_response("Olá")

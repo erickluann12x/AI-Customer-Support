@@ -126,3 +126,15 @@ def test_execute_tool_propagates_unexpected_errors(monkeypatch: pytest.MonkeyPat
         registry.execute_tool("get_order_status", {"order_id": 123})
 
     tool.assert_called_once_with(123)
+
+
+def test_execute_tool_rejects_a_valid_id_outside_the_request_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tool = Mock(wraps=registry.get_order_status)
+    monkeypatch.setattr(registry, "get_order_status", tool)
+
+    with pytest.raises(registry.InvalidToolArgumentsError, match="does not match the request"):
+        registry.execute_tool("get_order_status", {"order_id": 456}, expected_order_id=123)
+
+    tool.assert_not_called()

@@ -10,5 +10,11 @@ def get_support_service() -> SupportService:
     provider = OllamaProvider(settings)
     if settings.support_tool_calling_enabled:
         orchestrator = ToolCallingOrchestrator(provider)
-        return SupportService(ToolCallingSupportAdapter(orchestrator))
-    return SupportService(provider)
+        order_lookup = ToolCallingSupportAdapter(orchestrator)
+    else:
+        order_lookup = None
+    return SupportService(
+        provider,
+        order_lookup=order_lookup,
+        deadline_seconds=settings.support_request_deadline_seconds,
+    )

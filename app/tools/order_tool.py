@@ -3,6 +3,7 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 OrderId = Annotated[int, Field(strict=True, gt=0)]
+type OrderStatusResult = dict[str, int | bool | str | None]
 _ORDER_ID_ADAPTER = TypeAdapter(OrderId)
 
 
@@ -20,7 +21,7 @@ _SYNTHETIC_ORDERS: dict[int, tuple[str, str | None]] = {
 }
 
 
-def get_order_status(order_id: int) -> dict[str, int | bool | str | None]:
+def get_order_status(order_id: int) -> OrderStatusResult:
     """Look up an order in the synthetic demonstration data."""
     order_id = _ORDER_ID_ADAPTER.validate_python(order_id)
     order = _SYNTHETIC_ORDERS.get(order_id)

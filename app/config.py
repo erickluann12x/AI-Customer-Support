@@ -5,6 +5,8 @@ from pathlib import Path
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, field_validator
 
+from app.request_deadline import DEFAULT_SUPPORT_REQUEST_DEADLINE_SECONDS
+
 
 class Settings(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
@@ -23,6 +25,16 @@ class Settings(BaseModel):
     ollama_temperature: float = Field(default=0.3, ge=0, allow_inf_nan=False)
 
     support_tool_calling_enabled: bool = False
+    support_request_deadline_seconds: float = Field(
+        default=DEFAULT_SUPPORT_REQUEST_DEADLINE_SECONDS, gt=0, allow_inf_nan=False
+    )
+
+    @field_validator("support_request_deadline_seconds", mode="before")
+    @classmethod
+    def reject_boolean_deadline(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Support deadline must be a positive number of seconds.")
+        return value
 
     @field_validator("ollama_base_url")
     @classmethod

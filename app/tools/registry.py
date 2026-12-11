@@ -2,7 +2,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from app.tools.order_tool import OrderStatusArguments, get_order_status
+from app.tools.order_tool import OrderStatusArguments, OrderStatusResult, get_order_status
 
 _ORDER_STATUS_NAME = "get_order_status"
 
@@ -33,8 +33,10 @@ def get_tool_definitions() -> list[dict[str, Any]]:
     ]
 
 
-def execute_tool(name: str, arguments: object) -> dict[str, int | bool | str | None]:
-    """Dispatch an allowed tool after validating its argument object."""
+def execute_tool(
+    name: str, arguments: object, *, expected_order_id: int | None = None
+) -> OrderStatusResult:
+    """Validate arguments and any supplied request context before dispatch."""
     if not isinstance(name, str) or name != _ORDER_STATUS_NAME:
         raise UnknownToolError("Unknown tool.")
     if not isinstance(arguments, dict):
@@ -45,4 +47,6 @@ def execute_tool(name: str, arguments: object) -> dict[str, int | bool | str | N
     except ValidationError:
         raise InvalidToolArgumentsError("Tool arguments do not match the schema.") from None
 
+    if expected_order_id is not None and validated.order_id != expected_order_id:
+        raise InvalidToolArgumentsError("Tool order ID does not match the request.")
     return get_order_status(validated.order_id)

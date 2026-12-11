@@ -1,4 +1,5 @@
 import json
+import logging
 
 import httpx
 import pytest
@@ -11,10 +12,13 @@ from app.providers.ollama_provider import (
     OllamaHTTPError,
     OllamaProvider,
     OllamaResponseError,
+    OllamaTimeoutError,
 )
 
+pytestmark = pytest.mark.anyio
 
-def test_generate_response_sends_configured_request() -> None:
+
+async def test_generate_response_sends_configured_request() -> None:
     settings = Settings.model_validate(
         {
             "ollama_base_url": "http://localhost:12345/",
@@ -62,34 +66,63 @@ def test_generate_response_sends_configured_request() -> None:
             },
         )
 
-    with httpx.Client(transport=httpx.MockTransport(handle_request)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_request)) as client:
         provider: LLMProvider = OllamaProvider(settings, client)
 
-        assert provider.generate_response("Onde está meu pedido?") == "Como posso ajudar?"
+        assert await provider.generate_response("Onde está meu pedido?") == "Como posso ajudar?"
         assert not client.is_closed
 
 
-@pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ReadTimeout])
-def test_generation_connection_failure_is_sanitized_and_not_retried(
+@pytest.mark.parametrize(
+    ("error_type", "expected_error", "outcome"),
+    [
+        (httpx.ConnectError, OllamaConnectionError, "connection_failure"),
+        (httpx.ReadTimeout, OllamaTimeoutError, "http_timeout"),
+    ],
+)
+async def test_generation_transport_failure_is_sanitized_and_not_retried(
     error_type: type[httpx.TransportError],
+    expected_error: type[OllamaConnectionError | OllamaTimeoutError],
+    outcome: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     attempts = 0
+    caplog.set_level(logging.INFO, logger="app.providers.ollama_provider")
 
     def handle_request(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
         attempts += 1
         raise error_type("private transport details", request=request)
 
-    with httpx.Client(transport=httpx.MockTransport(handle_request)) as client:
-        with pytest.raises(OllamaConnectionError) as error:
-            OllamaProvider(Settings(), client).generate_response("Olá")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_request)) as client:
+        with pytest.raises(expected_error) as error:
+            await OllamaProvider(Settings(), client).generate_response("Olá")
 
     assert attempts == 1
     assert "private transport details" not in str(error.value)
+    event, = caplog.messages
+    assert event.startswith(f"inference_attempt provider=ollama state=failed outcome={outcome} ")
+    assert "private transport details" not in event
+
+
+async def test_invalid_response_diagnostics_do_not_log_payloads(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="app.providers.ollama_provider")
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"invalid body private-prompt-and-trace")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_request)) as client:
+        with pytest.raises(OllamaResponseError):
+            await OllamaProvider(Settings(), client).generate_response("private-customer-message")
+
+    event, = caplog.messages
+    assert event.startswith("inference_attempt provider=ollama state=failed outcome=invalid_response ")
+    assert "private-prompt-and-trace" not in event
+    assert "private-customer-message" not in event
 
 
 @pytest.mark.parametrize("status_code", [307, 500])
-def test_unsuccessful_http_status_is_rejected(status_code: int) -> None:
+async def test_unsuccessful_http_status_is_rejected(status_code: int) -> None:
     def handle_request(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/api/chat"
         return httpx.Response(
@@ -98,11 +131,11 @@ def test_unsuccessful_http_status_is_rejected(status_code: int) -> None:
             text="private response body",
         )
 
-    with httpx.Client(
+    async with httpx.AsyncClient(
         transport=httpx.MockTransport(handle_request), follow_redirects=True
     ) as client:
         with pytest.raises(OllamaHTTPError) as error:
-            OllamaProvider(Settings(), client).generate_response("Olá")
+            await OllamaProvider(Settings(), client).generate_response("Olá")
 
     assert "private response body" not in str(error.value)
     assert "127.0.0.1" not in str(error.value)
@@ -126,13 +159,13 @@ def test_unsuccessful_http_status_is_rejected(status_code: int) -> None:
         ),
     ],
 )
-def test_invalid_model_response_is_rejected(body: bytes) -> None:
+async def test_invalid_model_response_is_rejected(body: bytes) -> None:
     def handle_request(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=body)
 
-    with httpx.Client(transport=httpx.MockTransport(handle_request)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_request)) as client:
         with pytest.raises(OllamaResponseError):
-            OllamaProvider(Settings(), client).generate_response("Olá")
+            await OllamaProvider(Settings(), client).generate_response("Olá")
 
 
 @pytest.mark.parametrize(
@@ -142,29 +175,29 @@ def test_invalid_model_response_is_rejected(body: bytes) -> None:
         pytest.param({"done": False}, id="generation-not-finished"),
     ],
 )
-def test_incomplete_model_response_is_rejected(completion: dict[str, bool | str]) -> None:
+async def test_incomplete_model_response_is_rejected(completion: dict[str, bool | str]) -> None:
     def handle_request(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             json={"message": {"content": "Informe o número do pedido."}, **completion},
         )
 
-    with httpx.Client(transport=httpx.MockTransport(handle_request)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_request)) as client:
         with pytest.raises(OllamaResponseError, match="incomplete response"):
-            OllamaProvider(Settings(), client).generate_response("Olá")
+            await OllamaProvider(Settings(), client).generate_response("Olá")
 
 
-def test_provider_closes_a_client_it_creates(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_provider_closes_a_client_it_creates(monkeypatch: pytest.MonkeyPatch) -> None:
     def handle_request(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"message": {"content": "Olá!"}})
 
-    owned_client = httpx.Client(transport=httpx.MockTransport(handle_request))
+    owned_client = httpx.AsyncClient(transport=httpx.MockTransport(handle_request))
 
-    def create_client(*, trust_env: bool) -> httpx.Client:
+    def create_client(*, trust_env: bool) -> httpx.AsyncClient:
         assert not trust_env
         return owned_client
 
-    monkeypatch.setattr(httpx, "Client", create_client)
+    monkeypatch.setattr(httpx, "AsyncClient", create_client)
 
-    assert OllamaProvider(Settings()).generate_response("Olá") == "Olá!"
+    assert await OllamaProvider(Settings()).generate_response("Olá") == "Olá!"
     assert owned_client.is_closed

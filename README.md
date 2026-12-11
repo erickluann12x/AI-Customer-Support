@@ -20,18 +20,77 @@ The `dev` group adds Pytest. To install the project with only production depende
 
 On macOS and Linux, use `python3.14 -m venv .venv` and run the pip commands with `.venv/bin/python`.
 
+## Support request deadline
+
+`SUPPORT_REQUEST_DEADLINE_SECONDS` defaults to `60` and accepts positive, finite seconds,
+including fractions. One monotonic deadline starts when the support route begins processing,
+after request parsing, validation, and dependency setup. It covers both support modes, all chat
+rounds, tool decisions and execution, and constructing the response object. Server queuing,
+response serialization and transmission, and `/health` are outside this scope.
+
+The active support path uses `asyncio.timeout_at()` and `httpx.AsyncClient`. On expiration,
+the application cancels pending asynchronous Ollama I/O and returns the same generic HTTP 503
+used for other expected support failures. `OLLAMA_TIMEOUT_SECONDS` still limits individual HTTPX
+phases such as connection and reads. Those timeouts have a separate internal error category.
+The tool and chat attempt ceilings still apply. Caller cancellation propagates. HTTP cancellation
+stops waiting for Ollama locally. The Ollama server may continue generating after disconnect.
+Synchronous work, including parsing, the in-memory lookup and formatting, cannot be interrupted
+mid-operation. Deadline checks stop further work at these boundaries and reject late responses.
+Cancellation and resource cleanup are cooperative, so cleanup can finish after the deadline.
+
+Enable standard Python `INFO` logging for `app.providers.ollama_provider` and `app.routers.support`
+to see `inference_attempt` and `support_deadline_exceeded` events. Inference events record the
+provider, state, safe outcome category, duration and remaining budget in milliseconds when
+available. They omit message and prompt content, tool inputs and results, credentials, raw HTTP
+bodies, thinking traces, and exception details.
+
 ## Tool calling
 
 `SUPPORT_TOOL_CALLING_ENABLED` defaults to `false`. In this mode, `POST /support/message`
-uses the existing text-only prompt. With `true`, the dependency injects an adapter into
-`SupportService` through the same `LLMProvider` contract. The adapter starts each request with a
-tool-aware system prompt and the user message. `ToolCallingOrchestrator` uses structured chat and
-the allowlisted registry, with up to three chat calls and two tool call attempts per request.
+returns a fixed capability message for recognized order lookups. General support uses the
+text-only prompt in either mode, without advertising any tools. With `true`, a recognized order
+lookup with one valid identifier is sent to the model with the `get_order_status` tool definition.
+The model must request the tool with that same identifier. The registry validates the tool name,
+strict arguments, and identifier match before calling the lookup function.
 
-`get_order_status` is the only available tool. It accepts a positive integer and reads in-memory
-synthetic demonstration data. Order `123` has a delivery estimate, `789` has no estimate, and
-`999` is absent from the data. An estimate is not a delivery guarantee. The demo has no access to
-real customer accounts or orders.
+The first valid tool result ends the loop. The application formats the reply from the synthetic
+data, typically after one model call. Order `123` has a delivery estimate, `789` is delivered
+with no estimate, and `999` is absent. Delivery estimates are labeled as such, with no guarantee.
+A rejected tool call consumes an attempt and can be retried while budget remains. The ceilings
+are three chat calls and two tool attempts per request. At the default limits, a correction
+can use one additional model call. A direct model reply during a lookup, exhausted budget, or
+provider failure results in the existing generic HTTP 503.
+
+### Supported Portuguese lookup requests
+
+Recognition uses the whole message, ignoring letter case and collapsing whitespace. Each of
+the following forms accepts one optional terminal `?`, `.` or `!`. Alternatives within brackets
+indicate literal choices. The identifier goes after `pedido`.
+
+- `pedido`
+- `status [do | de | do meu] pedido`, optionally preceded by `qual o` or `qual é o`
+- `previsão de entrega [do | de | do meu] pedido`, optionally preceded by `qual a` or `qual é a`
+  (`previsao` also works)
+- `[onde está | onde esta | cadê | cade] [o meu | o | meu] pedido`
+- `[consulte | consultar | rastreie | rastrear] [o meu | o | meu] pedido` (the second group is optional)
+
+Use a space, `#`, `número` or `numero`, or a spaced `nº`, `n°` or `no` (optionally followed by
+a period) before the identifier. The identifier is one to six ASCII digits with a positive value.
+Leading zeroes are accepted. Examples include `pedido 123`, `Cadê meu pedido #123?` and
+`Qual é a previsão de entrega do pedido nº 123?`.
+
+With tools enabled, a supported phrase without an identifier asks for it directly. Messages
+that mention a pedido and resemble a lookup but fall outside the supported syntax ask for one
+identifier in a separate message. This includes multiple identifiers, extra clauses, unrelated
+numbers alongside the lookup, and formatted dates or phone numbers. Order messages mentioning
+cancellation, refunds, reversals, or returns get a fixed limitation response. These responses
+use no model calls. The application never picks an identifier out of an otherwise unsupported
+message, and messages routed to general support cannot execute a lookup.
+
+This limited recognition cannot detect every order-related request or prevent every hallucination
+in unrestricted natural language. A number explicitly labeled as an order identifier in the
+supported syntax is treated as such. Matching it to a tool argument is a scope check for the
+synthetic demonstration. Real customer data would require authorization based on customer identity.
 
 ### Local PowerShell test
 
@@ -65,8 +124,6 @@ foreach ($message in $messages) {
 To resume the text-only flow, stop the API, set `$env:SUPPORT_TOOL_CALLING_ENABLED = 'false'`,
 and restart it.
 
-Automated tests verify that synthetic tool results reach the model request using fake providers or
-simulated HTTP responses. Evaluate real local inference before enabling the flag by default. Check
-whether the model calls the tool when appropriate, asks for the identifier when needed, and reports
-the results accurately. The prompt provides behavioral guidance. The registry and orchestrator
-enforce tool access, argument validation, and execution limits.
+Automated tests use fake providers or simulated HTTP responses. They verify the model-driven
+tool request, rejection of mismatched identifiers before lookup, and deterministic formatting of
+synthetic results. Evaluate real local tool selection before enabling the flag by default.

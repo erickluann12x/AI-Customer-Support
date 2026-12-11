@@ -1,14 +1,17 @@
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.dependencies import get_support_service
 from app.providers.llm_provider import LLMProviderError
+from app.request_deadline import SupportDeadlineExceededError, support_deadline
 from app.schemas.support import SupportRequest, SupportResponse, SupportUnavailableResponse
 from app.services.support_service import SupportService
 from app.services.tool_calling_orchestrator import ToolCallingError
 
 router = APIRouter(prefix="/support", tags=["Support"])
+logger = logging.getLogger(__name__)
 
 
 @router.post(
@@ -22,15 +25,19 @@ router = APIRouter(prefix="/support", tags=["Support"])
         }
     },
 )
-def send_message(
+async def send_message(
     request: SupportRequest,
     support_service: Annotated[SupportService, Depends(get_support_service)],
 ) -> SupportResponse:
     try:
-        response = support_service.process_message(request.message)
-    except (LLMProviderError, ToolCallingError):
+        async with support_deadline(support_service.deadline_seconds) as deadline:
+            response = await support_service.process_message(request.message, deadline=deadline)
+            deadline.check()
+            return SupportResponse(response=response)
+    except (LLMProviderError, ToolCallingError, SupportDeadlineExceededError) as exc:
+        if isinstance(exc, SupportDeadlineExceededError):
+            logger.info("support_deadline_exceeded")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="O atendimento está temporariamente indisponível. Tente novamente mais tarde.",
         ) from None
-    return SupportResponse(response=response)

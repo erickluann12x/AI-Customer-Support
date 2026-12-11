@@ -1,7 +1,10 @@
+import asyncio
+import logging
 from collections.abc import Sequence
 from contextlib import nullcontext
 from json import dumps
 from math import isfinite
+from time import perf_counter
 
 import httpx
 
@@ -13,6 +16,9 @@ from app.providers.llm_provider import (
     LLMProviderError,
     ToolCall,
 )
+from app.request_deadline import RequestDeadline, SupportDeadlineExceededError
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
     "Responda em português do Brasil. Seja educado, conciso e prestativo. "
@@ -38,7 +44,11 @@ class OllamaProviderError(LLMProviderError):
 
 
 class OllamaConnectionError(OllamaProviderError):
-    """Ollama could not be reached or the request timed out."""
+    """Ollama could not be reached or the connection failed."""
+
+
+class OllamaTimeoutError(OllamaProviderError):
+    """An individual HTTP operation timed out."""
 
 
 class OllamaHTTPError(OllamaProviderError):
@@ -50,21 +60,37 @@ class OllamaResponseError(OllamaProviderError):
 
 
 class OllamaProvider:
-    def __init__(self, settings: Settings, client: httpx.Client | None = None) -> None:
+    def __init__(self, settings: Settings, client: httpx.AsyncClient | None = None) -> None:
         """Use the supplied client without taking ownership of it."""
         self._settings = settings
         self._client = client
 
-    def generate_response(self, message: str) -> str:
+    async def generate_response(
+        self, message: str, *, deadline: RequestDeadline | None = None
+    ) -> str:
         messages = (ChatMessage("system", SYSTEM_PROMPT), ChatMessage("user", message))
-        response = self.chat(messages)
-        if response.tool_calls:
-            raise OllamaResponseError("Ollama returned tool calls for a text-only request.")
+        response = await self._infer(messages, None, deadline=deadline, text_only=True)
         return response.content.strip()
 
-    def chat(
-        self, messages: Sequence[ChatMessage], tools: Sequence[JsonObject] | None = None
+    async def chat(
+        self,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[JsonObject] | None = None,
+        *,
+        deadline: RequestDeadline | None = None,
     ) -> ChatResponse:
+        return await self._infer(messages, tools, deadline=deadline, text_only=False)
+
+    async def _infer(
+        self,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[JsonObject] | None,
+        *,
+        deadline: RequestDeadline | None,
+        text_only: bool,
+    ) -> ChatResponse:
+        if deadline is not None:
+            deadline.check()
         settings = self._settings
         url = f"{str(settings.ollama_base_url).rstrip('/')}/api/chat"
         payload: JsonObject = {
@@ -81,28 +107,72 @@ class OllamaProvider:
         if tools is not None:
             payload["tools"] = list(tools)
 
-        client_context = (
-            nullcontext(self._client) if self._client is not None else httpx.Client(trust_env=False)
-        )
+        started = perf_counter()
+        state = "failed"
+        outcome = "unexpected_error"
         try:
-            with client_context as client:
-                response = client.post(
+            client_context = (
+                nullcontext(self._client)
+                if self._client is not None
+                else httpx.AsyncClient(trust_env=False)
+            )
+            async with client_context as client:
+                if deadline is not None:
+                    deadline.check()
+                response = await client.post(
                     url,
                     json=payload,
                     timeout=settings.ollama_timeout_seconds,
                     follow_redirects=False,
                 )
                 response.raise_for_status()
-        except (httpx.TimeoutException, httpx.NetworkError, httpx.ProxyError):
-            raise OllamaConnectionError("Could not reach Ollama or the request timed out.") from None
-        except (httpx.RequestError, httpx.HTTPStatusError):
-            raise OllamaHTTPError("Ollama returned an invalid HTTP response.") from None
 
-        try:
-            data = response.json(parse_float=_parse_finite_float, parse_constant=_parse_finite_float)
-        except (ValueError, RecursionError):
-            raise OllamaResponseError("Ollama returned an invalid JSON response.") from None
-        return _parse_chat_response(data)
+            try:
+                data = response.json(
+                    parse_float=_parse_finite_float, parse_constant=_parse_finite_float
+                )
+            except (ValueError, RecursionError):
+                raise OllamaResponseError("Ollama returned an invalid JSON response.") from None
+            reply = _parse_chat_response(data)
+            if text_only and reply.tool_calls:
+                raise OllamaResponseError("Ollama returned tool calls for a text-only request.")
+            if deadline is not None:
+                deadline.check()
+        except asyncio.CancelledError:
+            state = "cancelled"
+            outcome = "cancelled"
+            raise
+        except SupportDeadlineExceededError:
+            outcome = "deadline_exceeded"
+            raise
+        except httpx.TimeoutException:
+            outcome = "http_timeout"
+            raise OllamaTimeoutError("An Ollama HTTP operation timed out.") from None
+        except (httpx.NetworkError, httpx.ProxyError):
+            outcome = "connection_failure"
+            raise OllamaConnectionError("Could not reach Ollama.") from None
+        except (httpx.RequestError, httpx.HTTPStatusError):
+            outcome = "http_failure"
+            raise OllamaHTTPError("Ollama returned an invalid HTTP response.") from None
+        except OllamaResponseError:
+            outcome = "invalid_response"
+            raise
+        else:
+            state = "completed"
+            outcome = "success"
+            return reply
+        finally:
+            remaining_ms = (
+                f"{deadline.remaining_seconds() * 1000:.3f}" if deadline is not None else "n/a"
+            )
+            logger.info(
+                "inference_attempt provider=ollama state=%s outcome=%s "
+                "duration_ms=%.3f remaining_ms=%s",
+                state,
+                outcome,
+                (perf_counter() - started) * 1000,
+                remaining_ms,
+            )
 
 
 def _serialize_message(message: ChatMessage) -> JsonObject:

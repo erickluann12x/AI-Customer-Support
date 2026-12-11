@@ -11,6 +11,7 @@ from app.providers.llm_provider import (
     LLMProviderError,
     ToolCall,
 )
+from app.request_deadline import RequestDeadline
 from app.services.tool_calling_orchestrator import (
     ExecutionLimitExceededError,
     ToolCallingError,
@@ -18,14 +19,20 @@ from app.services.tool_calling_orchestrator import (
 )
 from app.tools import registry
 
+pytestmark = pytest.mark.anyio
+
 
 class FakeChatProvider:
     def __init__(self, *responses: ChatResponse | LLMProviderError) -> None:
         self._responses = iter(responses)
         self.calls: list[tuple[tuple[ChatMessage, ...], Sequence[JsonObject] | None]] = []
 
-    def chat(
-        self, messages: Sequence[ChatMessage], tools: Sequence[JsonObject] | None = None
+    async def chat(
+        self,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[JsonObject] | None = None,
+        *,
+        deadline: RequestDeadline | None = None,
     ) -> ChatResponse:
         self.calls.append((tuple(messages), tools))
         response = next(self._responses)
@@ -34,63 +41,53 @@ class FakeChatProvider:
         return response
 
 
-def test_returns_direct_text_and_advertises_registered_tools() -> None:
-    messages = (ChatMessage("user", "Olá"),)
-    provider = FakeChatProvider(ChatResponse("  Como posso ajudar? \n"))
+async def test_returns_tool_result_and_advertises_registered_tools(
+    active_deadline: RequestDeadline,
+) -> None:
+    messages = (ChatMessage("user", "Pedido 123"),)
+    order_call = ToolCall("get_order_status", {"order_id": 123}, index=0, id="call-123")
+    provider = FakeChatProvider(ChatResponse("Vou consultar.", (order_call,)))
 
-    assert ToolCallingOrchestrator(provider).run(messages) == "Como posso ajudar?"
+    result = await ToolCallingOrchestrator(provider).run(
+        messages, expected_order_id=123, deadline=active_deadline
+    )
+
+    assert result == {
+        "order_id": 123,
+        "found": True,
+        "status": "Em transporte",
+        "estimated_delivery": "2026-12-08",
+    }
     assert provider.calls == [(messages, registry.get_tool_definitions())]
 
 
-def test_single_tool_result_is_replayed_and_only_final_text_is_returned() -> None:
-    messages = (ChatMessage("user", "Pedido 123"),)
-    order_call = ToolCall("get_order_status", {"order_id": 123}, index=0, id="call-123")
-    intermediate = ChatResponse("Vou consultar.", (order_call,))
-    provider = FakeChatProvider(intermediate, ChatResponse("O pedido está em transporte."))
-
-    assert ToolCallingOrchestrator(provider).run(messages) == "O pedido está em transporte."
-    assert provider.calls[1][0] == (
-        *messages,
-        ChatMessage("assistant", intermediate.content, tool_calls=(order_call,)),
-        ChatMessage(
-            "tool",
-            {
-                "order_id": 123,
-                "found": True,
-                "status": "Em transporte",
-                "estimated_delivery": "2026-12-08",
-            },
-            tool_name="get_order_status",
-            tool_call_id="call-123",
-        ),
-    )
-
-
-def test_batch_replays_calls_and_results_in_provider_order() -> None:
-    messages = (ChatMessage("user", "Pedidos 999 e 789"),)
+@pytest.mark.parametrize("identifiers", [(999, 789), (789, 999), (789, 789)])
+async def test_batch_dispatches_only_one_matching_lookup(
+    identifiers: tuple[int, int],
+    monkeypatch: pytest.MonkeyPatch,
+    active_deadline: RequestDeadline,
+) -> None:
+    messages = (ChatMessage("user", "Pedido 789"),)
     calls = (
-        ToolCall("get_order_status", {"order_id": 999}, index=1, id="call-999"),
-        ToolCall("get_order_status", {"order_id": 789}, index=0),
+        ToolCall("get_order_status", {"order_id": identifiers[0]}, index=1, id="first"),
+        ToolCall("get_order_status", {"order_id": identifiers[1]}, index=0),
     )
-    provider = FakeChatProvider(ChatResponse("", calls), ChatResponse("Consulta concluída."))
+    provider = FakeChatProvider(ChatResponse("", calls))
+    order_tool = Mock(wraps=registry.get_order_status)
+    monkeypatch.setattr(registry, "get_order_status", order_tool)
 
-    assert ToolCallingOrchestrator(provider).run(messages) == "Consulta concluída."
-    assert provider.calls[0][0] == messages
-    assert provider.calls[1][0] == (
-        *messages,
-        ChatMessage("assistant", "", tool_calls=calls),
-        ChatMessage(
-            "tool",
-            {"order_id": 999, "found": False},
-            tool_name="get_order_status",
-            tool_call_id="call-999",
-        ),
-        ChatMessage(
-            "tool",
-            {"order_id": 789, "found": True, "status": "Entregue", "estimated_delivery": None},
-            tool_name="get_order_status",
-        ),
+    result = await ToolCallingOrchestrator(provider).run(
+        messages, expected_order_id=789, deadline=active_deadline
     )
+
+    assert result == {
+        "order_id": 789,
+        "found": True,
+        "status": "Entregue",
+        "estimated_delivery": None,
+    }
+    assert provider.calls == [(messages, registry.get_tool_definitions())]
+    order_tool.assert_called_once_with(789)
 
 
 @pytest.mark.parametrize(
@@ -98,10 +95,15 @@ def test_batch_replays_calls_and_results_in_provider_order() -> None:
     [
         ("app.tools.order_tool.get_order_status", {"order_id": 123}, "unknown_tool"),
         ("get_order_status", {"order_id": "invalid fixture"}, "invalid_tool_arguments"),
+        ("get_order_status", {"order_id": 456}, "invalid_tool_arguments"),
     ],
 )
-def test_expected_tool_rejection_is_safe_and_model_can_correct_it(
-    name: str, arguments: JsonObject, error_code: str, monkeypatch: pytest.MonkeyPatch
+async def test_expected_tool_rejection_is_safe_and_model_can_correct_it(
+    name: str,
+    arguments: JsonObject,
+    error_code: str,
+    monkeypatch: pytest.MonkeyPatch,
+    active_deadline: RequestDeadline,
 ) -> None:
     order_tool = Mock(wraps=registry.get_order_status)
     monkeypatch.setattr(registry, "get_order_status", order_tool)
@@ -110,28 +112,34 @@ def test_expected_tool_rejection_is_safe_and_model_can_correct_it(
     provider = FakeChatProvider(
         ChatResponse("", (rejected,)),
         ChatResponse("", (corrected,)),
-        ChatResponse("O pedido está em transporte."),
     )
 
-    assert ToolCallingOrchestrator(provider).run([]) == "O pedido está em transporte."
-    assert provider.calls[1][0][-1] == ChatMessage(
-        "tool", {"error": error_code}, tool_name=name, tool_call_id="rejected"
+    result = await ToolCallingOrchestrator(provider).run(
+        [], expected_order_id=123, deadline=active_deadline
     )
-    assert provider.calls[2][0][:-2] == provider.calls[1][0]
-    assert provider.calls[2][0][-1].tool_call_id == "corrected"
+
+    assert result["status"] == "Em transporte"
+    assert provider.calls[1][0] == (
+        ChatMessage("assistant", "", tool_calls=(rejected,)),
+        ChatMessage("tool", {"error": error_code}, tool_name=name, tool_call_id="rejected"),
+    )
+    assert len(provider.calls) == 2
     order_tool.assert_called_once_with(123)
 
 
 @pytest.mark.parametrize(
     ("name", "arguments"),
     [
-        pytest.param("get_order_status", {"order_id": 789}, id="valid"),
+        pytest.param("get_order_status", {"order_id": 789}, id="valid-but-mismatched"),
         pytest.param("get_order_status", {}, id="invalid-arguments"),
         pytest.param("unknown_tool", {}, id="unknown-tool"),
     ],
 )
-def test_attempt_counts_and_oversized_followup_batch_is_rejected_before_dispatch(
-    name: str, arguments: JsonObject, monkeypatch: pytest.MonkeyPatch
+async def test_attempt_counts_and_oversized_followup_batch_is_rejected_before_dispatch(
+    name: str,
+    arguments: JsonObject,
+    monkeypatch: pytest.MonkeyPatch,
+    active_deadline: RequestDeadline,
 ) -> None:
     execute_tool = Mock(wraps=registry.execute_tool)
     monkeypatch.setattr(registry, "execute_tool", execute_tool)
@@ -143,43 +151,72 @@ def test_attempt_counts_and_oversized_followup_batch_is_rejected_before_dispatch
     provider = FakeChatProvider(ChatResponse("", (first_call,)), ChatResponse("", batch))
 
     with pytest.raises(ExecutionLimitExceededError, match="Tool call attempt limit"):
-        ToolCallingOrchestrator(provider).run([])
+        await ToolCallingOrchestrator(provider).run(
+            [], expected_order_id=123, deadline=active_deadline
+        )
 
-    execute_tool.assert_called_once_with(name, arguments)
+    execute_tool.assert_called_once_with(name, arguments, expected_order_id=123)
     assert len(provider.calls) == 2
 
 
-def test_chat_call_limit_blocks_tools_on_last_call_even_with_tool_budget(
+async def test_chat_call_limit_ends_failed_lookup_even_with_tool_budget(
     monkeypatch: pytest.MonkeyPatch,
+    active_deadline: RequestDeadline,
 ) -> None:
     execute_tool = Mock(wraps=registry.execute_tool)
     monkeypatch.setattr(registry, "execute_tool", execute_tool)
     requests = [
         ChatResponse("Texto intermediário.", (ToolCall("get_order_status", {"order_id": order_id}),))
-        for order_id in (123, 456, 789)
+        for order_id in (999, 456, 789, 123)
     ]
     provider = FakeChatProvider(*requests)
 
     with pytest.raises(ExecutionLimitExceededError, match="Chat provider call limit"):
-        ToolCallingOrchestrator(provider, max_tool_attempts=3).run([])
+        await ToolCallingOrchestrator(provider, max_tool_attempts=4).run(
+            [], expected_order_id=123, deadline=active_deadline
+        )
 
     assert len(provider.calls) == 3
     assert execute_tool.call_args_list == [
-        call("get_order_status", {"order_id": 123}),
-        call("get_order_status", {"order_id": 456}),
+        call("get_order_status", {"order_id": 999}, expected_order_id=123),
+        call("get_order_status", {"order_id": 456}, expected_order_id=123),
+        call("get_order_status", {"order_id": 789}, expected_order_id=123),
     ]
 
 
-def test_single_allowed_chat_call_cannot_execute_tools(monkeypatch: pytest.MonkeyPatch) -> None:
-    execute_tool = Mock()
-    monkeypatch.setattr(registry, "execute_tool", execute_tool)
+async def test_single_allowed_chat_call_can_finish_with_a_valid_lookup(
+    active_deadline: RequestDeadline,
+) -> None:
     order_call = ToolCall("get_order_status", {"order_id": 123})
     provider = FakeChatProvider(ChatResponse("", (order_call,)))
 
-    with pytest.raises(ExecutionLimitExceededError, match="Chat provider call limit"):
-        ToolCallingOrchestrator(provider, max_chat_calls=1).run([])
+    result = await ToolCallingOrchestrator(provider, max_chat_calls=1).run(
+        [], expected_order_id=123, deadline=active_deadline
+    )
 
-    execute_tool.assert_not_called()
+    assert result["order_id"] == 123
+    assert len(provider.calls) == 1
+
+
+async def test_rejections_stop_chat_when_the_attempt_budget_is_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+    active_deadline: RequestDeadline,
+) -> None:
+    rejected = ToolCall("get_order_status", {"order_id": 456})
+    corrected = ToolCall("get_order_status", {"order_id": 123})
+    provider = FakeChatProvider(
+        ChatResponse("", (rejected,)), ChatResponse("", (rejected,)), ChatResponse("", (corrected,))
+    )
+    order_tool = Mock(wraps=registry.get_order_status)
+    monkeypatch.setattr(registry, "get_order_status", order_tool)
+
+    with pytest.raises(ExecutionLimitExceededError, match="Tool call attempt limit"):
+        await ToolCallingOrchestrator(provider).run(
+            [], expected_order_id=123, deadline=active_deadline
+        )
+
+    assert len(provider.calls) == 2
+    order_tool.assert_not_called()
 
 
 @pytest.mark.parametrize("limit", [0, -1, True, 1.0, "2", None])
@@ -189,43 +226,60 @@ def test_rejects_non_positive_or_non_integer_limits(option: str, limit: int) -> 
         ToolCallingOrchestrator(FakeChatProvider(), **{option: limit})
 
 
-@pytest.mark.parametrize("content", ["", " \n\t ", "<THINK>internal</THINK>Olá"])
-def test_rejects_unusable_final_text_without_retry(content: str) -> None:
+@pytest.mark.parametrize(
+    "content", ["", " \n\t ", "<THINK>internal</THINK>Olá", "O pedido foi entregue."]
+)
+async def test_rejects_text_without_lookup_without_retry(
+    content: str,
+    active_deadline: RequestDeadline,
+) -> None:
     provider = FakeChatProvider(ChatResponse(content))
 
-    with pytest.raises(ToolCallingError, match="no usable final text"):
-        ToolCallingOrchestrator(provider).run([])
+    with pytest.raises(ToolCallingError, match="did not complete the order lookup"):
+        await ToolCallingOrchestrator(provider).run(
+            [], expected_order_id=123, deadline=active_deadline
+        )
 
     assert len(provider.calls) == 1
 
 
-def test_provider_error_propagates_after_a_tool_result() -> None:
+async def test_provider_error_propagates_after_a_tool_rejection(
+    active_deadline: RequestDeadline,
+) -> None:
     failure = LLMProviderError("provider failed")
-    order_call = ToolCall("get_order_status", {"order_id": 123})
+    order_call = ToolCall("get_order_status", {"order_id": 456})
     provider = FakeChatProvider(ChatResponse("", (order_call,)), failure)
 
     with pytest.raises(LLMProviderError) as error:
-        ToolCallingOrchestrator(provider).run([])
+        await ToolCallingOrchestrator(provider).run(
+            [], expected_order_id=123, deadline=active_deadline
+        )
 
     assert error.value is failure
     assert len(provider.calls) == 2
 
 
-def test_unexpected_tool_error_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_unexpected_tool_error_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+    active_deadline: RequestDeadline,
+) -> None:
     failure = RuntimeError("unexpected tool failure")
     monkeypatch.setattr(registry, "get_order_status", Mock(side_effect=failure))
     order_call = ToolCall("get_order_status", {"order_id": 123})
     provider = FakeChatProvider(ChatResponse("", (order_call,)))
 
     with pytest.raises(RuntimeError) as error:
-        ToolCallingOrchestrator(provider).run([])
+        await ToolCallingOrchestrator(provider).run(
+            [], expected_order_id=123, deadline=active_deadline
+        )
 
     assert error.value is failure
     assert len(provider.calls) == 1
 
 
-def test_run_preserves_inputs_and_does_not_share_history_or_budgets(
+async def test_run_preserves_inputs_and_does_not_share_history_or_budgets(
     monkeypatch: pytest.MonkeyPatch,
+    active_deadline: RequestDeadline,
 ) -> None:
     first_messages = [ChatMessage("user", "Pedido 123")]
     second_messages = [ChatMessage("user", "Pedido 456")]
@@ -236,15 +290,17 @@ def test_run_preserves_inputs_and_does_not_share_history_or_budgets(
     get_definitions = Mock(return_value=definitions)
     monkeypatch.setattr(registry, "get_tool_definitions", get_definitions)
     provider = FakeChatProvider(
-        ChatResponse("", (first_call,)),
-        ChatResponse("Em transporte."),
         ChatResponse("", (second_call,)),
-        ChatResponse("Em preparação."),
+        ChatResponse("", (first_call,)),
+        ChatResponse("", (second_call,)),
     )
-    orchestrator = ToolCallingOrchestrator(provider, max_chat_calls=2, max_tool_attempts=1)
+    orchestrator = ToolCallingOrchestrator(provider, max_chat_calls=2, max_tool_attempts=2)
 
-    assert orchestrator.run(first_messages) == "Em transporte."
-    assert orchestrator.run(second_messages) == "Em preparação."
+    first_result = await orchestrator.run(first_messages, expected_order_id=123, deadline=active_deadline)
+    second_result = await orchestrator.run(second_messages, expected_order_id=456, deadline=active_deadline)
+
+    assert first_result["status"] == "Em transporte"
+    assert second_result["status"] == "Em preparação"
     assert first_messages == [ChatMessage("user", "Pedido 123")]
     assert second_messages == [ChatMessage("user", "Pedido 456")]
     assert definitions == original_definitions
@@ -254,8 +310,5 @@ def test_run_preserves_inputs_and_does_not_share_history_or_budgets(
     for _, tools in provider.calls:
         assert tools == original_definitions
     assert provider.calls[1][0][:-1] == (
-        *first_messages, ChatMessage("assistant", "", tool_calls=(first_call,))
-    )
-    assert provider.calls[3][0][:-1] == (
-        *second_messages, ChatMessage("assistant", "", tool_calls=(second_call,))
+        *first_messages, ChatMessage("assistant", "", tool_calls=(second_call,))
     )

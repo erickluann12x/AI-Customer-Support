@@ -2,6 +2,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+from app.request_deadline import RequestDeadline
+
 type JsonValue = str | int | float | bool | None | list[JsonValue] | JsonObject
 type JsonObject = dict[str, JsonValue]
 type ChatRole = Literal["system", "user", "assistant", "tool"]
@@ -37,10 +39,16 @@ class LLMProviderError(RuntimeError):
 
 
 class LLMProvider(Protocol):
-    def generate_response(self, message: str) -> str: ...
+    async def generate_response(
+        self, message: str, *, deadline: RequestDeadline | None = None
+    ) -> str: ...
 
 
 class ChatProvider(Protocol):
-    def chat(
-        self, messages: Sequence[ChatMessage], tools: Sequence[JsonObject] | None = None
+    async def chat(
+        self,
+        messages: Sequence[ChatMessage],
+        tools: Sequence[JsonObject] | None = None,
+        *,
+        deadline: RequestDeadline | None = None,
     ) -> ChatResponse: ...

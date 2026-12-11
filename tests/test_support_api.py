@@ -1,7 +1,7 @@
 import json
 from functools import partial
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import httpx
 import pytest
@@ -17,6 +17,7 @@ from app.providers.ollama_provider import (
     OllamaHTTPError,
     OllamaProvider,
     OllamaResponseError,
+    OllamaTimeoutError,
 )
 from app.services.support_service import SupportService
 
@@ -37,8 +38,8 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Mock:
 @pytest.mark.parametrize(
     "message",
     [
-        pytest.param("Onde está meu pedido?", id="valid"),
-        pytest.param(" \tOnde está meu pedido?\n ", id="trimmed"),
+        pytest.param("Como entro em contato com a loja?", id="valid"),
+        pytest.param(" \tComo entro em contato com a loja?\n ", id="trimmed"),
     ],
 )
 def test_send_message_returns_injected_provider_response(message: str, provider: Mock) -> None:
@@ -47,7 +48,7 @@ def test_send_message_returns_injected_provider_response(message: str, provider:
 
     assert response.status_code == 200
     assert response.json() == {"response": "Confira o canal oficial da loja."}
-    provider.generate_response.assert_called_once_with("Onde está meu pedido?")
+    provider.generate_response.assert_awaited_once_with("Como entro em contato com a loja?", deadline=ANY)
 
 
 def test_send_message_accepts_maximum_length_after_trimming(provider: Mock) -> None:
@@ -57,7 +58,7 @@ def test_send_message_accepts_maximum_length_after_trimming(provider: Mock) -> N
 
     assert response.status_code == 200
     assert response.json() == {"response": "Confira o canal oficial da loja."}
-    provider.generate_response.assert_called_once_with(message)
+    provider.generate_response.assert_awaited_once_with(message, deadline=ANY)
 
 
 @pytest.mark.parametrize(
@@ -87,7 +88,8 @@ def test_send_message_rejects_invalid_request(payload: dict[str, object], provid
         pytest.param({"SUPPORT_TOOL_CALLING_ENABLED": "false"}, id="explicitly-disabled"),
     ],
 )
-def test_send_message_uses_ollama_dependency_without_openai_key(
+@pytest.mark.anyio
+async def test_send_message_uses_ollama_dependency_without_openai_key(
     tool_calling_settings: dict[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -100,15 +102,17 @@ def test_send_message_uses_ollama_dependency_without_openai_key(
         )
     )
 
-    with httpx.Client(transport=httpx.MockTransport(transport_handler)) as ollama_client:
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(transport_handler)) as ollama_client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client,
+    ):
         monkeypatch.setattr(
             dependencies, "OllamaProvider", partial(OllamaProvider, client=ollama_client)
         )
         get_support_service()
         transport_handler.assert_not_called()
 
-        with TestClient(app) as client:
-            response = client.post("/support/message", json={"message": "  Olá!  "})
+        response = await client.post("/support/message", json={"message": "  Olá!  "})
 
     assert response.status_code == 200
     assert response.json() == {"response": "Como posso ajudar?"}
@@ -125,7 +129,29 @@ def test_send_message_uses_ollama_dependency_without_openai_key(
 
 
 @pytest.mark.parametrize(
-    "error_type", [LLMProviderError, OllamaConnectionError, OllamaHTTPError, OllamaResponseError]
+    "message", ["Status do pedido 123?", "Onde está meu pedido?", "Pedido 123 ou 456?"]
+)
+def test_text_only_api_declines_order_lookup_without_inference(
+    message: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "environ", {})
+    provider = Mock(spec=OllamaProvider)
+    monkeypatch.setattr(dependencies, "OllamaProvider", Mock(return_value=provider))
+
+    with TestClient(app) as client:
+        response = client.post("/support/message", json={"message": message})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "response": "Nesta demonstração, a consulta de pedidos está desativada."
+    }
+    assert provider.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [LLMProviderError, OllamaConnectionError, OllamaTimeoutError, OllamaHTTPError, OllamaResponseError],
 )
 def test_send_message_returns_safe_503_for_provider_failure(
     error_type: type[LLMProviderError], provider: Mock

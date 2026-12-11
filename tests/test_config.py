@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from app.config import load_settings
+from app.config import Settings, load_settings
 
 
 @pytest.fixture(autouse=True)
@@ -23,6 +23,7 @@ def isolate_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         "OLLAMA_CONTEXT_WINDOW",
         "OLLAMA_TEMPERATURE",
         "SUPPORT_TOOL_CALLING_ENABLED",
+        "SUPPORT_REQUEST_DEADLINE_SECONDS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -50,6 +51,25 @@ def test_load_settings_uses_ollama_defaults() -> None:
 
 def test_load_settings_disables_tool_calling_by_default() -> None:
     assert load_settings().support_tool_calling_enabled is False
+
+
+def test_load_settings_uses_default_support_deadline() -> None:
+    assert load_settings().support_request_deadline_seconds == 60
+
+
+def test_settings_rejects_boolean_support_deadline() -> None:
+    with pytest.raises(ValidationError, match="support_request_deadline_seconds"):
+        Settings(support_request_deadline_seconds=True)
+
+
+def test_load_settings_support_deadline_uses_process_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    env_file = Path("settings.env")
+    env_file.write_text("SUPPORT_REQUEST_DEADLINE_SECONDS=15\n", encoding="utf-8")
+
+    assert load_settings(env_file).support_request_deadline_seconds == 15
+
+    monkeypatch.setenv("SUPPORT_REQUEST_DEADLINE_SECONDS", "0.25")
+    assert load_settings(env_file).support_request_deadline_seconds == 0.25
 
 
 @pytest.mark.parametrize(
@@ -154,6 +174,13 @@ def test_load_settings_reads_local_file_without_exporting_values() -> None:
         ("OLLAMA_TEMPERATURE", "-0.5"),
         ("SUPPORT_TOOL_CALLING_ENABLED", "maybe"),
         ("SUPPORT_TOOL_CALLING_ENABLED", ""),
+        ("SUPPORT_REQUEST_DEADLINE_SECONDS", "0"),
+        ("SUPPORT_REQUEST_DEADLINE_SECONDS", "-10"),
+        ("SUPPORT_REQUEST_DEADLINE_SECONDS", "nan"),
+        ("SUPPORT_REQUEST_DEADLINE_SECONDS", "inf"),
+        ("SUPPORT_REQUEST_DEADLINE_SECONDS", "-inf"),
+        ("SUPPORT_REQUEST_DEADLINE_SECONDS", ""),
+        ("SUPPORT_REQUEST_DEADLINE_SECONDS", "true"),
     ],
 )
 def test_load_settings_rejects_invalid_values(
