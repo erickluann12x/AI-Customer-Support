@@ -4,6 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.dependencies import get_support_service
+from app.observability import log_event
 from app.providers.llm_provider import LLMProviderError
 from app.request_deadline import SupportDeadlineExceededError, support_deadline
 from app.schemas.support import SupportRequest, SupportResponse, SupportUnavailableResponse
@@ -36,7 +37,7 @@ async def send_message(
             return SupportResponse(response=response)
     except (LLMProviderError, ToolCallingError, SupportDeadlineExceededError) as exc:
         if isinstance(exc, SupportDeadlineExceededError):
-            logger.info("support_deadline_exceeded")
+            log_event(logger, "support_deadline_exceeded")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="O atendimento está temporariamente indisponível. Tente novamente mais tarde.",

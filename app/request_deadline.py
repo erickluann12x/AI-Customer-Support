@@ -14,9 +14,14 @@ class SupportDeadlineExceededError(RuntimeError):
 class RequestDeadline:
     expires_at: float
     clock: Callable[[], float]
+    _timeout: asyncio.Timeout | None = None
 
     def remaining_seconds(self) -> float:
         return max(0.0, self.expires_at - self.clock())
+
+    def timeout_expired(self) -> bool:
+        """Report whether the asyncio timer has fired."""
+        return self._timeout is not None and self._timeout.expired()
 
     def check(self) -> None:
         if self.remaining_seconds() == 0:
@@ -26,8 +31,9 @@ class RequestDeadline:
 @asynccontextmanager
 async def support_deadline(seconds: float) -> AsyncIterator[RequestDeadline]:
     clock = asyncio.get_running_loop().time
-    deadline = RequestDeadline(clock() + seconds, clock)
-    timeout = asyncio.timeout_at(deadline.expires_at)
+    expires_at = clock() + seconds
+    timeout = asyncio.timeout_at(expires_at)
+    deadline = RequestDeadline(expires_at, clock, timeout)
     try:
         async with timeout:
             deadline.check()

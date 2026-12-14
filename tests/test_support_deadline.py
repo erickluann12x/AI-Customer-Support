@@ -1,6 +1,5 @@
 import asyncio
 import json
-import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
@@ -20,6 +19,7 @@ from app.routers import support
 from app.services.tool_calling_orchestrator import ToolCallingOrchestrator
 from app.tools import registry
 from app.tools.order_tool import OrderStatusResult
+from tests.conftest import ApplicationLogs
 
 pytestmark = pytest.mark.anyio
 
@@ -100,12 +100,10 @@ async def test_deadline_cancels_http_body_read_and_closes_owned_resources(
     tool_enabled: bool,
     clock: ManualClock,
     settings: dict[str, str],
-    caplog: pytest.LogCaptureFixture,
+    app_logs: ApplicationLogs,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings["SUPPORT_TOOL_CALLING_ENABLED"] = str(tool_enabled)
-    caplog.set_level(logging.INFO, logger="app.providers.ollama_provider")
-    caplog.set_level(logging.INFO, logger="app.routers.support")
     loop = asyncio.get_running_loop()
 
     async def advance_past_deadline() -> None:
@@ -145,18 +143,33 @@ async def test_deadline_cancels_http_body_read_and_closes_owned_resources(
     handler.assert_called_once()
     assert handler.call_args.args[0].extensions["timeout"]["read"] == 25
     order_tool.assert_not_called()
-    assert "inference_attempt provider=ollama state=cancelled outcome=cancelled" in caplog.text
-    assert "remaining_ms=0.000" in caplog.text
-    assert "support_deadline_exceeded" in caplog.messages
-    assert SENSITIVE not in caplog.text
+    request_id = response.headers["X-Request-ID"]
+    assert {event["request_id"] for event in app_logs.events()} == {request_id}
+    [inference_event] = app_logs.events("inference_attempt")
+    assert inference_event["provider"] == "ollama"
+    assert inference_event["state"] == "cancelled"
+    assert inference_event["outcome"] == "deadline_exceeded"
+    assert inference_event["remaining_ms"] == 0
+    assert {"input_tokens", "output_tokens", "generation_ms"}.isdisjoint(inference_event)
+    assert not app_logs.events("tool_attempt")
+    if tool_enabled:
+        [agent] = app_logs.events("agent_execution")
+        assert agent["outcome"] == "deadline_exceeded"
+        assert agent["chat_calls"] == 1 and agent["tool_attempts_charged"] == 0
+        assert agent["request_id"] == request_id
+    else:
+        assert not app_logs.events("agent_execution")
+    [deadline_event] = app_logs.events("support_deadline_exceeded")
+    assert deadline_event["request_id"] == request_id
+    [failed_event] = app_logs.events("request_failed")
+    assert failed_event["status_code"] == 503
+    assert SENSITIVE not in app_logs.getvalue()
 
 
 async def test_external_cancellation_propagates_and_borrowed_client_stays_open(
-    settings: dict[str, str], caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    settings: dict[str, str], app_logs: ApplicationLogs, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings["SUPPORT_TOOL_CALLING_ENABLED"] = "true"
-    caplog.set_level(logging.INFO, logger="app.providers.ollama_provider")
-    caplog.set_level(logging.INFO, logger="app.routers.support")
 
     async def cancel_from_event_loop() -> None:
         task = asyncio.current_task()
@@ -191,9 +204,22 @@ async def test_external_cancellation_propagates_and_borrowed_client_stays_open(
     assert response.json() == {"response": "Como posso ajudar?"}
     assert handler.call_count == 2
     order_tool.assert_not_called()
-    assert "inference_attempt provider=ollama state=cancelled outcome=cancelled" in caplog.text
-    assert "support_deadline_exceeded" not in caplog.messages
-    assert SENSITIVE not in caplog.text
+    failed_inference, successful_inference = app_logs.events("inference_attempt")
+    [failed_request] = app_logs.events("request_failed")
+    assert failed_inference["state"] == failed_inference["outcome"] == "cancelled"
+    assert failed_inference["request_id"] == failed_request["request_id"]
+    assert {"input_tokens", "output_tokens", "generation_ms"}.isdisjoint(failed_inference)
+    [agent] = app_logs.events("agent_execution")
+    assert agent["outcome"] == "cancelled" and agent["chat_calls"] == 1
+    assert agent["tool_attempts_processed"] == agent["tool_attempts_charged"] == 0
+    assert agent["request_id"] == failed_request["request_id"]
+    assert not app_logs.events("tool_attempt")
+    assert failed_request["outcome"] == "cancelled"
+    assert failed_request["status_code"] is None
+    assert successful_inference["request_id"] == response.headers["X-Request-ID"]
+    assert failed_request["request_id"] != successful_inference["request_id"]
+    assert not app_logs.events("support_deadline_exceeded")
+    assert SENSITIVE not in app_logs.getvalue()
 
 
 async def test_concurrent_support_requests_have_independent_deadlines(
@@ -247,11 +273,10 @@ async def test_concurrent_support_requests_have_independent_deadlines(
 async def test_inference_rounds_share_one_budget_and_preserve_order_validation(
     clock: ManualClock,
     settings: dict[str, str],
-    caplog: pytest.LogCaptureFixture,
+    app_logs: ApplicationLogs,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings["SUPPORT_TOOL_CALLING_ENABLED"] = "true"
-    caplog.set_level(logging.INFO, logger="app.providers.ollama_provider")
     monkeypatch.setattr(ollama_provider, "perf_counter", clock)
     payloads: list[dict[str, object]] = []
 
@@ -281,12 +306,23 @@ async def test_inference_rounds_share_one_budget_and_preserve_order_validation(
     }
     order_tool.assert_called_once_with(123)
     assert len(payloads) == 2 and all("tools" in payload for payload in payloads)
-    assert caplog.messages == [
-        "inference_attempt provider=ollama state=completed outcome=success "
-        "duration_ms=3000.000 remaining_ms=7000.000",
-        "inference_attempt provider=ollama state=completed outcome=success "
-        "duration_ms=4000.000 remaining_ms=3000.000",
-    ]
+    first, second = app_logs.events("inference_attempt")
+    for event in (first, second):
+        assert event["provider"] == "ollama"
+        assert event["state"] == "completed"
+        assert event["outcome"] == "success"
+        assert event["request_id"] == response.headers["X-Request-ID"]
+    assert (first["duration_ms"], first["remaining_ms"]) == (3000, 7000)
+    assert (second["duration_ms"], second["remaining_ms"]) == (4000, 3000)
+    assert (first["http_duration_ms"], second["http_duration_ms"]) == (3000, 4000)
+    rejected, executed = app_logs.events("tool_attempt")
+    assert rejected["tool"] == executed["tool"] == "get_order_status"
+    assert (rejected["outcome"], executed["outcome"]) == ("contextual_mismatch", "success")
+    assert all("get_order_status" not in event.values() for event in (first, second))
+    assert all(
+        value not in app_logs.getvalue()
+        for value in ('"order_id"', "pedido 123", "Pedido 123", "08/12/2026")
+    )
 
 
 async def test_no_retry_when_rejected_tool_check_uses_the_remaining_budget(
@@ -326,7 +362,7 @@ async def test_no_retry_when_rejected_tool_check_uses_the_remaining_budget(
 
 
 async def test_orchestrator_checks_budget_before_inference_and_before_tool(
-    clock: ManualClock, monkeypatch: pytest.MonkeyPatch
+    clock: ManualClock, monkeypatch: pytest.MonkeyPatch, app_logs: ApplicationLogs,
 ) -> None:
     async def late_inference(*args: object, **kwargs: object) -> ChatResponse:
         clock.advance(2)
@@ -348,10 +384,16 @@ async def test_orchestrator_checks_budget_before_inference_and_before_tool(
         )
     provider.chat.assert_awaited_once()
     execute_tool.assert_not_called()
+    before_chat, after_chat = app_logs.events("agent_execution")
+    assert before_chat["chat_calls"] == 0 and after_chat["chat_calls"] == 1
+    for event in (before_chat, after_chat):
+        assert event["outcome"] == "deadline_exceeded"
+        assert event["tool_attempts_charged"] == event["tool_attempts_processed"] == 0
+    assert not app_logs.events("tool_attempt")
 
 
 async def test_late_tool_result_is_discarded(
-    clock: ManualClock, monkeypatch: pytest.MonkeyPatch
+    clock: ManualClock, monkeypatch: pytest.MonkeyPatch, app_logs: ApplicationLogs,
 ) -> None:
     get_order_status = registry.get_order_status
 
@@ -371,6 +413,10 @@ async def test_late_tool_result_is_discarded(
 
     lookup.assert_called_once_with(123)
     provider.chat.assert_awaited_once()
+    tool, agent = app_logs.events()
+    assert tool["event"] == "tool_attempt" and tool["outcome"] == "success"
+    assert agent["event"] == "agent_execution" and agent["outcome"] == "deadline_exceeded"
+    assert agent["tool_attempts_charged"] == agent["tool_attempts_processed"] == 1
 
 
 async def test_deadline_covers_final_http_response_construction(

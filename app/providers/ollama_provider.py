@@ -4,11 +4,13 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from json import dumps
 from math import isfinite
+from re import compile
 from time import perf_counter
 
 import httpx
 
 from app.config import Settings
+from app.observability import log_event
 from app.providers.llm_provider import (
     ChatMessage,
     ChatResponse,
@@ -19,6 +21,21 @@ from app.providers.llm_provider import (
 from app.request_deadline import RequestDeadline, SupportDeadlineExceededError
 
 logger = logging.getLogger(__name__)
+
+_LOG_MODEL_NAME = compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*"
+    r"(?::[A-Za-z0-9][A-Za-z0-9._-]*)?"
+)
+_MAX_LOG_MODEL_LENGTH = 128
+_MAX_METRIC_INTEGER = (1 << 63) - 1
+_INVALID_JSON_INTEGER = object()
+_TOKEN_FIELDS = {"prompt_eval_count": "input_tokens", "eval_count": "output_tokens"}
+_DURATION_FIELDS = {
+    "total_duration": "ollama_total_ms",
+    "load_duration": "model_load_ms",
+    "prompt_eval_duration": "prompt_eval_ms",
+    "eval_duration": "generation_ms",
+}
 
 SYSTEM_PROMPT = (
     "Responda em português do Brasil. Seja educado, conciso e prestativo. "
@@ -110,6 +127,8 @@ class OllamaProvider:
         started = perf_counter()
         state = "failed"
         outcome = "unexpected_error"
+        http_duration_ms = None
+        metrics: dict[str, str | int | float] = {}
         try:
             client_context = (
                 nullcontext(self._client)
@@ -119,28 +138,37 @@ class OllamaProvider:
             async with client_context as client:
                 if deadline is not None:
                     deadline.check()
-                response = await client.post(
-                    url,
-                    json=payload,
-                    timeout=settings.ollama_timeout_seconds,
-                    follow_redirects=False,
-                )
+                http_started = perf_counter()
+                try:
+                    response = await client.post(
+                        url,
+                        json=payload,
+                        timeout=settings.ollama_timeout_seconds,
+                        follow_redirects=False,
+                    )
+                finally:
+                    http_duration_ms = round((perf_counter() - http_started) * 1000, 3)
                 response.raise_for_status()
 
             try:
-                data = response.json(
-                    parse_float=_parse_finite_float, parse_constant=_parse_finite_float
-                )
+                data = _decode_response_json(response)
             except (ValueError, RecursionError):
                 raise OllamaResponseError("Ollama returned an invalid JSON response.") from None
+            if not isinstance(data, dict):
+                raise OllamaResponseError("Ollama returned an invalid chat response.")
             reply = _parse_chat_response(data)
             if text_only and reply.tool_calls:
                 raise OllamaResponseError("Ollama returned tool calls for a text-only request.")
+            parsed_metrics = _read_inference_metrics(data)
             if deadline is not None:
                 deadline.check()
         except asyncio.CancelledError:
             state = "cancelled"
-            outcome = "cancelled"
+            outcome = (
+                "deadline_exceeded"
+                if deadline is not None and deadline.timeout_expired()
+                else "cancelled"
+            )
             raise
         except SupportDeadlineExceededError:
             outcome = "deadline_exceeded"
@@ -160,18 +188,24 @@ class OllamaProvider:
         else:
             state = "completed"
             outcome = "success"
+            metrics = parsed_metrics
             return reply
         finally:
+            duration_ms = round((perf_counter() - started) * 1000, 3)
             remaining_ms = (
-                f"{deadline.remaining_seconds() * 1000:.3f}" if deadline is not None else "n/a"
+                round(deadline.remaining_seconds() * 1000, 3) if deadline is not None else None
             )
-            logger.info(
-                "inference_attempt provider=ollama state=%s outcome=%s "
-                "duration_ms=%.3f remaining_ms=%s",
-                state,
-                outcome,
-                (perf_counter() - started) * 1000,
-                remaining_ms,
+            log_event(
+                logger,
+                "inference_attempt",
+                provider="ollama",
+                model=_model_for_log(settings.ollama_model),
+                state=state,
+                outcome=outcome,
+                duration_ms=duration_ms,
+                http_duration_ms=http_duration_ms,
+                remaining_ms=remaining_ms,
+                **metrics,
             )
 
 
@@ -213,9 +247,76 @@ def _parse_finite_float(value: str) -> float:
     return number
 
 
-def _parse_chat_response(data: object) -> ChatResponse:
-    if not isinstance(data, dict):
-        raise OllamaResponseError("Ollama returned an invalid chat response.")
+def _decode_response_json(response: httpx.Response) -> object:
+    try:
+        return response.json(parse_float=_parse_finite_float, parse_constant=_parse_finite_float)
+    except ValueError:
+        # Retain all object members so duplicate keys cannot hide invalid numbers.
+        pairs = response.json(
+            parse_float=float,
+            parse_constant=float,
+            parse_int=_parse_integer_or_marker,
+            object_pairs_hook=tuple,
+        )
+        if not isinstance(pairs, tuple):
+            raise ValueError("Invalid chat response JSON.")
+        return {
+            key: value if key in _TOKEN_FIELDS or key in _DURATION_FIELDS else _restore_json(value)
+            for key, value in pairs
+        }
+
+
+def _parse_integer_or_marker(value: str) -> object:
+    try:
+        return int(value)
+    except ValueError:
+        return _INVALID_JSON_INTEGER
+
+
+def _restore_json(value: object) -> object:
+    if value is _INVALID_JSON_INTEGER or (isinstance(value, float) and not isfinite(value)):
+        raise ValueError("Invalid JSON number.")
+    if isinstance(value, tuple):
+        return {key: _restore_json(item) for key, item in value}
+    if isinstance(value, list):
+        return [_restore_json(item) for item in value]
+    return value
+
+
+def _model_for_log(name: str) -> str | None:
+    if len(name) <= _MAX_LOG_MODEL_LENGTH and _LOG_MODEL_NAME.fullmatch(name):
+        return name
+    return None
+
+
+def _optional_metric_integer(value: object) -> int | None:
+    return value if type(value) is int and 0 <= value <= _MAX_METRIC_INTEGER else None
+
+
+def _read_inference_metrics(data: dict[str, object]) -> dict[str, str | int | float]:
+    metrics: dict[str, str | int | float] = {}
+    for source, field in _TOKEN_FIELDS.items():
+        count = _optional_metric_integer(data.get(source))
+        if count is not None:
+            metrics[field] = count
+    for source, field in _DURATION_FIELDS.items():
+        nanoseconds = _optional_metric_integer(data.get(source))
+        if nanoseconds is not None:
+            metrics[field] = nanoseconds / 1_000_000
+
+    output_tokens = _optional_metric_integer(data.get("eval_count"))
+    generation_ns = _optional_metric_integer(data.get("eval_duration"))
+    if output_tokens is not None and generation_ns is not None and generation_ns > 0:
+        tokens_per_second = output_tokens * 1_000_000_000 / generation_ns
+        if isfinite(tokens_per_second):
+            metrics["output_tokens_per_second"] = tokens_per_second
+
+    if data.get("done_reason") == "stop":
+        metrics["done_reason"] = "stop"
+    return metrics
+
+
+def _parse_chat_response(data: dict[str, object]) -> ChatResponse:
     done = data.get("done", True)
     done_reason = data.get("done_reason", "")
     if done is False or done_reason == "length":

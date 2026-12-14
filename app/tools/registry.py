@@ -1,8 +1,13 @@
+import logging
+from time import perf_counter
 from typing import Any
 
 from pydantic import ValidationError
 
+from app.observability import log_event
 from app.tools.order_tool import OrderStatusArguments, OrderStatusResult, get_order_status
+
+logger = logging.getLogger(__name__)
 
 _ORDER_STATUS_NAME = "get_order_status"
 
@@ -37,16 +42,35 @@ def execute_tool(
     name: str, arguments: object, *, expected_order_id: int | None = None
 ) -> OrderStatusResult:
     """Validate arguments and any supplied request context before dispatch."""
-    if not isinstance(name, str) or name != _ORDER_STATUS_NAME:
-        raise UnknownToolError("Unknown tool.")
-    if not isinstance(arguments, dict):
-        raise InvalidToolArgumentsError("Tool arguments must be a JSON object.")
-
+    started = perf_counter()
+    tool = "unknown"
+    outcome = "unexpected_error"
     try:
-        validated = OrderStatusArguments.model_validate(arguments)
-    except ValidationError:
-        raise InvalidToolArgumentsError("Tool arguments do not match the schema.") from None
+        if not isinstance(name, str) or name != _ORDER_STATUS_NAME:
+            outcome = "unknown_tool"
+            raise UnknownToolError("Unknown tool.")
+        tool = _ORDER_STATUS_NAME
+        if not isinstance(arguments, dict):
+            outcome = "invalid_arguments"
+            raise InvalidToolArgumentsError("Tool arguments must be a JSON object.")
 
-    if expected_order_id is not None and validated.order_id != expected_order_id:
-        raise InvalidToolArgumentsError("Tool order ID does not match the request.")
-    return get_order_status(validated.order_id)
+        try:
+            validated = OrderStatusArguments.model_validate(arguments)
+        except ValidationError:
+            outcome = "invalid_arguments"
+            raise InvalidToolArgumentsError("Tool arguments do not match the schema.") from None
+
+        if expected_order_id is not None and validated.order_id != expected_order_id:
+            outcome = "contextual_mismatch"
+            raise InvalidToolArgumentsError("Tool order ID does not match the request.")
+        result = get_order_status(validated.order_id)
+        outcome = "success"
+        return result
+    finally:
+        log_event(
+            logger,
+            "tool_attempt",
+            tool=tool,
+            outcome=outcome,
+            duration_ms=round((perf_counter() - started) * 1000, 3),
+        )

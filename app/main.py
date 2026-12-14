@@ -1,9 +1,22 @@
 from fastapi import FastAPI
+from starlette.types import ASGIApp
 
+from app.request_logging import RequestLoggingMiddleware
 from app.routers.support import router as support_router
 from app.schemas.health import HealthResponse
 
-app = FastAPI(title="AI Customer Support", version="0.1.0")
+
+class SupportApplication(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        # Wrap ServerErrorMiddleware so its 500 response passes through the same ASGI send.
+        return RequestLoggingMiddleware(super().build_middleware_stack())
+
+
+app = SupportApplication(
+    title="AI Customer Support",
+    version="0.1.0",
+    telemetry={"tracing": False, "metrics": False, "logs": False, "auto_configure": False},
+)
 app.include_router(support_router)
 
 

@@ -5,6 +5,7 @@ import pytest
 
 from app.tools import registry
 from app.tools.order_tool import OrderStatusArguments
+from tests.conftest import ApplicationLogs
 
 
 def test_get_tool_definitions_returns_only_the_order_tool() -> None:
@@ -61,12 +62,22 @@ def test_tool_definitions_are_independent() -> None:
     ],
 )
 def test_execute_tool_returns_json_serializable_order_result(
-    order_id: int, expected: dict[str, int | bool | str]
+    order_id: int,
+    expected: dict[str, int | bool | str],
+    app_logs: ApplicationLogs,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    readings = iter((10.0, 10.125))
+    monkeypatch.setattr(registry, "perf_counter", lambda: next(readings))
     result = registry.execute_tool("get_order_status", {"order_id": order_id})
 
     assert result == expected
     assert json.loads(json.dumps(result)) == expected
+    [event] = app_logs.events()
+    assert event["event"] == "tool_attempt" and event["request_id"] is None
+    assert event["tool"] == "get_order_status" and event["outcome"] == "success"
+    assert event["duration_ms"] == 125
+    assert {"order_id", "found", "status", "estimated_delivery"}.isdisjoint(event)
 
 
 def test_tool_definitions_are_json_serializable() -> None:
@@ -75,9 +86,9 @@ def test_tool_definitions_are_json_serializable() -> None:
     assert json.loads(json.dumps(definitions)) == definitions
 
 
-@pytest.mark.parametrize("name", ["unknown", "app.tools.order_tool.get_order_status"])
+@pytest.mark.parametrize("name", ["private-unregistered-name", "app.tools.order_tool.get_order_status"])
 def test_execute_tool_rejects_unregistered_names(
-    name: str, monkeypatch: pytest.MonkeyPatch
+    name: str, monkeypatch: pytest.MonkeyPatch, app_logs: ApplicationLogs,
 ) -> None:
     tool = Mock()
     monkeypatch.setattr(registry, "get_order_status", tool)
@@ -86,6 +97,9 @@ def test_execute_tool_rejects_unregistered_names(
         registry.execute_tool(name, {"order_id": 123})
 
     tool.assert_not_called()
+    [event] = app_logs.events("tool_attempt")
+    assert event["tool"] == "unknown" and event["outcome"] == "unknown_tool"
+    assert name not in app_logs.getvalue()
 
 
 @pytest.mark.parametrize(
@@ -107,7 +121,7 @@ def test_execute_tool_rejects_unregistered_names(
     ],
 )
 def test_execute_tool_rejects_invalid_arguments_before_calling_tool(
-    arguments: object, monkeypatch: pytest.MonkeyPatch
+    arguments: object, monkeypatch: pytest.MonkeyPatch, app_logs: ApplicationLogs,
 ) -> None:
     tool = Mock()
     monkeypatch.setattr(registry, "get_order_status", tool)
@@ -116,9 +130,13 @@ def test_execute_tool_rejects_invalid_arguments_before_calling_tool(
         registry.execute_tool("get_order_status", arguments)
 
     tool.assert_not_called()
+    [event] = app_logs.events("tool_attempt")
+    assert event["tool"] == "get_order_status" and event["outcome"] == "invalid_arguments"
 
 
-def test_execute_tool_propagates_unexpected_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_execute_tool_propagates_unexpected_errors(
+    monkeypatch: pytest.MonkeyPatch, app_logs: ApplicationLogs,
+) -> None:
     tool = Mock(side_effect=RuntimeError("unexpected error"))
     monkeypatch.setattr(registry, "get_order_status", tool)
 
@@ -126,10 +144,13 @@ def test_execute_tool_propagates_unexpected_errors(monkeypatch: pytest.MonkeyPat
         registry.execute_tool("get_order_status", {"order_id": 123})
 
     tool.assert_called_once_with(123)
+    [event] = app_logs.events("tool_attempt")
+    assert event["tool"] == "get_order_status" and event["outcome"] == "unexpected_error"
+    assert "unexpected error" not in app_logs.getvalue()
 
 
 def test_execute_tool_rejects_a_valid_id_outside_the_request_context(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, app_logs: ApplicationLogs,
 ) -> None:
     tool = Mock(wraps=registry.get_order_status)
     monkeypatch.setattr(registry, "get_order_status", tool)
@@ -138,3 +159,6 @@ def test_execute_tool_rejects_a_valid_id_outside_the_request_context(
         registry.execute_tool("get_order_status", {"order_id": 456}, expected_order_id=123)
 
     tool.assert_not_called()
+    [event] = app_logs.events("tool_attempt")
+    assert event["tool"] == "get_order_status" and event["outcome"] == "contextual_mismatch"
+    assert "order_id" not in app_logs.getvalue()

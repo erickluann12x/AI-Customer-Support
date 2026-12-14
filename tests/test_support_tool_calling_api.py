@@ -1,3 +1,4 @@
+import asyncio
 import json
 from functools import partial
 from pathlib import Path
@@ -9,11 +10,13 @@ from fastapi.testclient import TestClient
 
 from app import config, dependencies
 from app.main import app
+from app.observability import request_id_context
 from app.providers.llm_provider import ChatMessage, ChatResponse, JsonObject, ToolCall
 from app.providers.ollama_provider import SYSTEM_PROMPT, OllamaProvider
 from app.services.tool_calling_orchestrator import ToolCallingOrchestrator
 from app.services.tool_calling_support_adapter import TOOL_AWARE_SYSTEM_PROMPT
 from app.tools import registry
+from tests.conftest import ApplicationLogs
 
 SUPPORT_URL = "/support/message"
 UNAVAILABLE_RESPONSE = {
@@ -98,6 +101,100 @@ async def test_enabled_api_formats_synthetic_tool_results_in_one_chat_call(
         {"role": "user", "content": message},
     ]
     assert first["tools"] == registry.get_tool_definitions()
+
+
+@pytest.mark.anyio
+async def test_concurrent_agent_requests_keep_counters_and_events_correlated(
+    monkeypatch: pytest.MonkeyPatch, app_logs: ApplicationLogs,
+) -> None:
+    barrier = asyncio.Barrier(2)
+    calls: dict[str, list[str | None]] = {"Pedido 123": [], "Pedido 789": []}
+
+    async def infer(request: httpx.Request) -> httpx.Response:
+        messages = json.loads(request.content)["messages"]
+        customer_message = messages[1]["content"]
+        request_id = request_id_context.get()
+        request_calls = calls[customer_message]
+        request_calls.append(request_id)
+        if len(request_calls) == 1:
+            await barrier.wait()
+            assert request_id_context.get() == request_id
+
+        order_id = 789
+        if customer_message == "Pedido 123":
+            order_id = 456 if len(request_calls) == 1 else 123
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": "",
+                    "thinking": "private-agent-thinking",
+                    "tool_calls": [
+                        {
+                            "id": "private-tool-call-id",
+                            "function": {
+                                "name": "get_order_status", "arguments": {"order_id": order_id}
+                            },
+                        }
+                    ],
+                },
+                "done_reason": "stop",
+                "eval_count": 10,
+                "eval_duration": 500_000_000,
+            },
+        )
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(infer)) as ollama_client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client,
+    ):
+        monkeypatch.setattr(
+            dependencies, "OllamaProvider", partial(OllamaProvider, client=ollama_client)
+        )
+        # Share one service and orchestrator to exercise invocation-local state.
+        service = dependencies.get_support_service()
+        monkeypatch.setitem(app.dependency_overrides, dependencies.get_support_service, lambda: service)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(client.post(SUPPORT_URL, json={"message": "Pedido 123"}))
+            second = tasks.create_task(client.post(SUPPORT_URL, json={"message": "Pedido 789"}))
+
+    first_response, second_response = first.result(), second.result()
+    assert first_response.status_code == second_response.status_code == 200
+    assert first_response.json() == {
+        "response": "Na demonstração, o pedido 123 está em transporte. "
+        "A entrega está estimada para 08/12/2026, sem garantia."
+    }
+    assert second_response.json() == {
+        "response": "Na demonstração, o pedido 789 está entregue. Não há previsão de entrega disponível."
+    }
+    first_id = first_response.headers["X-Request-ID"]
+    second_id = second_response.headers["X-Request-ID"]
+    assert first_id != second_id
+    assert calls == {"Pedido 123": [first_id, first_id], "Pedido 789": [second_id]}
+    all_events = app_logs.events()
+    assert {event["request_id"] for event in all_events} == {first_id, second_id}
+
+    for request_id, tool_outcomes in (
+        (first_id, ["contextual_mismatch", "success"]), (second_id, ["success"]),
+    ):
+        events = [event for event in all_events if event["request_id"] == request_id]
+        rounds = len(tool_outcomes)
+        assert [event["event"] for event in events] == [
+            "request_started",
+            *(["inference_attempt", "tool_attempt"] * rounds),
+            "agent_execution",
+            "request_completed",
+        ]
+        assert [event["outcome"] for event in events if event["event"] == "tool_attempt"] == tool_outcomes
+        [agent] = [event for event in events if event["event"] == "agent_execution"]
+        assert agent["outcome"] == "grounded_result"
+        assert agent["chat_calls"] == agent["tool_attempts_charged"] == rounds
+        assert agent["tool_attempts_processed"] == rounds and agent["tool_attempts_blocked"] == 0
+    assert all(event["output_tokens_per_second"] == 20 for event in app_logs.events("inference_attempt"))
+    assert all(
+        value not in app_logs.getvalue()
+        for value in ("Pedido 123", "Pedido 789", "order_id", "private-", "08/12/2026")
+    )
 
 
 @pytest.mark.parametrize(

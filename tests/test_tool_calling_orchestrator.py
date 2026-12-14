@@ -12,12 +12,14 @@ from app.providers.llm_provider import (
     ToolCall,
 )
 from app.request_deadline import RequestDeadline
+from app.services import tool_calling_orchestrator
 from app.services.tool_calling_orchestrator import (
     ExecutionLimitExceededError,
     ToolCallingError,
     ToolCallingOrchestrator,
 )
 from app.tools import registry
+from tests.conftest import ApplicationLogs
 
 pytestmark = pytest.mark.anyio
 
@@ -66,6 +68,7 @@ async def test_batch_dispatches_only_one_matching_lookup(
     identifiers: tuple[int, int],
     monkeypatch: pytest.MonkeyPatch,
     active_deadline: RequestDeadline,
+    app_logs: ApplicationLogs,
 ) -> None:
     messages = (ChatMessage("user", "Pedido 789"),)
     calls = (
@@ -88,6 +91,14 @@ async def test_batch_dispatches_only_one_matching_lookup(
     }
     assert provider.calls == [(messages, registry.get_tool_definitions())]
     order_tool.assert_called_once_with(789)
+    [agent] = app_logs.events("agent_execution")
+    processed = 1 if identifiers[0] == 789 else 2
+    assert agent["chat_calls"] == 1
+    assert agent["tool_attempts_charged"] == 2
+    assert agent["tool_attempts_processed"] == processed
+    assert agent["tool_attempts_blocked"] == 0
+    assert agent["outcome"] == "grounded_result"
+    assert len(app_logs.events("tool_attempt")) == processed
 
 
 @pytest.mark.parametrize(
@@ -104,7 +115,10 @@ async def test_expected_tool_rejection_is_safe_and_model_can_correct_it(
     error_code: str,
     monkeypatch: pytest.MonkeyPatch,
     active_deadline: RequestDeadline,
+    app_logs: ApplicationLogs,
 ) -> None:
+    readings = iter((10.0, 10.125))
+    monkeypatch.setattr(tool_calling_orchestrator, "perf_counter", lambda: next(readings))
     order_tool = Mock(wraps=registry.get_order_status)
     monkeypatch.setattr(registry, "get_order_status", order_tool)
     rejected = ToolCall(name, arguments, id="rejected")
@@ -125,6 +139,14 @@ async def test_expected_tool_rejection_is_safe_and_model_can_correct_it(
     )
     assert len(provider.calls) == 2
     order_tool.assert_called_once_with(123)
+    rejected_event, successful_event, agent = app_logs.events()
+    assert rejected_event["event"] == successful_event["event"] == "tool_attempt"
+    assert rejected_event["outcome"] in {"unknown_tool", "invalid_arguments", "contextual_mismatch"}
+    assert successful_event["outcome"] == "success"
+    assert agent["event"] == "agent_execution" and agent["outcome"] == "grounded_result"
+    assert agent["chat_calls"] == agent["tool_attempts_charged"] == agent["tool_attempts_processed"] == 2
+    assert agent["tool_attempts_blocked"] == 0
+    assert agent["duration_ms"] == 125
 
 
 @pytest.mark.parametrize(
@@ -140,6 +162,7 @@ async def test_attempt_counts_and_oversized_followup_batch_is_rejected_before_di
     arguments: JsonObject,
     monkeypatch: pytest.MonkeyPatch,
     active_deadline: RequestDeadline,
+    app_logs: ApplicationLogs,
 ) -> None:
     execute_tool = Mock(wraps=registry.execute_tool)
     monkeypatch.setattr(registry, "execute_tool", execute_tool)
@@ -157,11 +180,18 @@ async def test_attempt_counts_and_oversized_followup_batch_is_rejected_before_di
 
     execute_tool.assert_called_once_with(name, arguments, expected_order_id=123)
     assert len(provider.calls) == 2
+    rejected, agent = app_logs.events()
+    assert rejected["event"] == "tool_attempt"
+    assert agent["event"] == "agent_execution" and agent["outcome"] == "execution_limit_exceeded"
+    assert agent["chat_calls"] == 2
+    assert agent["tool_attempts_charged"] == agent["tool_attempts_processed"] == 1
+    assert agent["tool_attempts_blocked"] == 2
 
 
 async def test_chat_call_limit_ends_failed_lookup_even_with_tool_budget(
     monkeypatch: pytest.MonkeyPatch,
     active_deadline: RequestDeadline,
+    app_logs: ApplicationLogs,
 ) -> None:
     execute_tool = Mock(wraps=registry.execute_tool)
     monkeypatch.setattr(registry, "execute_tool", execute_tool)
@@ -182,6 +212,10 @@ async def test_chat_call_limit_ends_failed_lookup_even_with_tool_budget(
         call("get_order_status", {"order_id": 456}, expected_order_id=123),
         call("get_order_status", {"order_id": 789}, expected_order_id=123),
     ]
+    [agent] = app_logs.events("agent_execution")
+    assert agent["outcome"] == "execution_limit_exceeded"
+    assert agent["chat_calls"] == agent["tool_attempts_charged"] == agent["tool_attempts_processed"] == 3
+    assert agent["tool_attempts_blocked"] == 0
 
 
 async def test_single_allowed_chat_call_can_finish_with_a_valid_lookup(
@@ -232,6 +266,7 @@ def test_rejects_non_positive_or_non_integer_limits(option: str, limit: int) -> 
 async def test_rejects_text_without_lookup_without_retry(
     content: str,
     active_deadline: RequestDeadline,
+    app_logs: ApplicationLogs,
 ) -> None:
     provider = FakeChatProvider(ChatResponse(content))
 
@@ -241,10 +276,14 @@ async def test_rejects_text_without_lookup_without_retry(
         )
 
     assert len(provider.calls) == 1
+    [agent] = app_logs.events()
+    assert agent["event"] == "agent_execution" and agent["outcome"] == "no_valid_tool_result"
+    assert agent["chat_calls"] == 1 and agent["tool_attempts_charged"] == 0
 
 
 async def test_provider_error_propagates_after_a_tool_rejection(
     active_deadline: RequestDeadline,
+    app_logs: ApplicationLogs,
 ) -> None:
     failure = LLMProviderError("provider failed")
     order_call = ToolCall("get_order_status", {"order_id": 456})
@@ -257,11 +296,16 @@ async def test_provider_error_propagates_after_a_tool_rejection(
 
     assert error.value is failure
     assert len(provider.calls) == 2
+    [agent] = app_logs.events("agent_execution")
+    assert agent["outcome"] == "provider_failure" and agent["chat_calls"] == 2
+    assert agent["tool_attempts_charged"] == agent["tool_attempts_processed"] == 1
+    assert "provider failed" not in app_logs.getvalue()
 
 
 async def test_unexpected_tool_error_propagates(
     monkeypatch: pytest.MonkeyPatch,
     active_deadline: RequestDeadline,
+    app_logs: ApplicationLogs,
 ) -> None:
     failure = RuntimeError("unexpected tool failure")
     monkeypatch.setattr(registry, "get_order_status", Mock(side_effect=failure))
@@ -275,6 +319,11 @@ async def test_unexpected_tool_error_propagates(
 
     assert error.value is failure
     assert len(provider.calls) == 1
+    tool, agent = app_logs.events()
+    assert tool["event"] == "tool_attempt" and agent["event"] == "agent_execution"
+    assert tool["outcome"] == agent["outcome"] == "unexpected_error"
+    assert agent["tool_attempts_charged"] == agent["tool_attempts_processed"] == 1
+    assert "unexpected tool failure" not in app_logs.getvalue()
 
 
 async def test_run_preserves_inputs_and_does_not_share_history_or_budgets(
