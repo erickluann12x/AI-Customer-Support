@@ -1,10 +1,8 @@
 import asyncio
 import logging
 from collections.abc import Sequence
-from contextlib import nullcontext
 from json import dumps
 from math import isfinite
-from re import compile
 from time import perf_counter
 
 import httpx
@@ -18,17 +16,17 @@ from app.providers.llm_provider import (
     LLMProviderError,
     ToolCall,
 )
+from app.providers.ollama_common import (
+    INVALID_JSON_INTEGER,
+    model_for_log,
+    ollama_client_context,
+    optional_metric_integer,
+    parse_integer_or_marker,
+)
 from app.request_deadline import RequestDeadline, SupportDeadlineExceededError
 
 logger = logging.getLogger(__name__)
 
-_LOG_MODEL_NAME = compile(
-    r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*"
-    r"(?::[A-Za-z0-9][A-Za-z0-9._-]*)?"
-)
-_MAX_LOG_MODEL_LENGTH = 128
-_MAX_METRIC_INTEGER = (1 << 63) - 1
-_INVALID_JSON_INTEGER = object()
 _TOKEN_FIELDS = {"prompt_eval_count": "input_tokens", "eval_count": "output_tokens"}
 _DURATION_FIELDS = {
     "total_duration": "ollama_total_ms",
@@ -94,9 +92,14 @@ class OllamaProvider:
         messages: Sequence[ChatMessage],
         tools: Sequence[JsonObject] | None = None,
         *,
+        response_schema: JsonObject | None = None,
         deadline: RequestDeadline | None = None,
     ) -> ChatResponse:
-        return await self._infer(messages, tools, deadline=deadline, text_only=False)
+        if tools is not None and response_schema is not None:
+            raise ValueError("Structured chat cannot use tools.")
+        return await self._infer(
+            messages, tools, deadline=deadline, text_only=False, response_schema=response_schema,
+        )
 
     async def _infer(
         self,
@@ -105,6 +108,7 @@ class OllamaProvider:
         *,
         deadline: RequestDeadline | None,
         text_only: bool,
+        response_schema: JsonObject | None = None,
     ) -> ChatResponse:
         if deadline is not None:
             deadline.check()
@@ -123,6 +127,8 @@ class OllamaProvider:
         }
         if tools is not None:
             payload["tools"] = list(tools)
+        if response_schema is not None:
+            payload["format"] = response_schema
 
         started = perf_counter()
         state = "failed"
@@ -130,12 +136,7 @@ class OllamaProvider:
         http_duration_ms = None
         metrics: dict[str, str | int | float] = {}
         try:
-            client_context = (
-                nullcontext(self._client)
-                if self._client is not None
-                else httpx.AsyncClient(trust_env=False)
-            )
-            async with client_context as client:
+            async with ollama_client_context(self._client) as client:
                 if deadline is not None:
                     deadline.check()
                 http_started = perf_counter()
@@ -199,7 +200,7 @@ class OllamaProvider:
                 logger,
                 "inference_attempt",
                 provider="ollama",
-                model=_model_for_log(settings.ollama_model),
+                model=model_for_log(settings.ollama_model),
                 state=state,
                 outcome=outcome,
                 duration_ms=duration_ms,
@@ -255,7 +256,7 @@ def _decode_response_json(response: httpx.Response) -> object:
         pairs = response.json(
             parse_float=float,
             parse_constant=float,
-            parse_int=_parse_integer_or_marker,
+            parse_int=parse_integer_or_marker,
             object_pairs_hook=tuple,
         )
         if not isinstance(pairs, tuple):
@@ -266,15 +267,8 @@ def _decode_response_json(response: httpx.Response) -> object:
         }
 
 
-def _parse_integer_or_marker(value: str) -> object:
-    try:
-        return int(value)
-    except ValueError:
-        return _INVALID_JSON_INTEGER
-
-
 def _restore_json(value: object) -> object:
-    if value is _INVALID_JSON_INTEGER or (isinstance(value, float) and not isfinite(value)):
+    if value is INVALID_JSON_INTEGER or (isinstance(value, float) and not isfinite(value)):
         raise ValueError("Invalid JSON number.")
     if isinstance(value, tuple):
         return {key: _restore_json(item) for key, item in value}
@@ -283,29 +277,19 @@ def _restore_json(value: object) -> object:
     return value
 
 
-def _model_for_log(name: str) -> str | None:
-    if len(name) <= _MAX_LOG_MODEL_LENGTH and _LOG_MODEL_NAME.fullmatch(name):
-        return name
-    return None
-
-
-def _optional_metric_integer(value: object) -> int | None:
-    return value if type(value) is int and 0 <= value <= _MAX_METRIC_INTEGER else None
-
-
 def _read_inference_metrics(data: dict[str, object]) -> dict[str, str | int | float]:
     metrics: dict[str, str | int | float] = {}
     for source, field in _TOKEN_FIELDS.items():
-        count = _optional_metric_integer(data.get(source))
+        count = optional_metric_integer(data.get(source))
         if count is not None:
             metrics[field] = count
     for source, field in _DURATION_FIELDS.items():
-        nanoseconds = _optional_metric_integer(data.get(source))
+        nanoseconds = optional_metric_integer(data.get(source))
         if nanoseconds is not None:
             metrics[field] = nanoseconds / 1_000_000
 
-    output_tokens = _optional_metric_integer(data.get("eval_count"))
-    generation_ns = _optional_metric_integer(data.get("eval_duration"))
+    output_tokens = optional_metric_integer(data.get("eval_count"))
+    generation_ns = optional_metric_integer(data.get("eval_duration"))
     if output_tokens is not None and generation_ns is not None and generation_ns > 0:
         tokens_per_second = output_tokens * 1_000_000_000 / generation_ns
         if isfinite(tokens_per_second):

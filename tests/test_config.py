@@ -22,7 +22,10 @@ def isolate_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         "OLLAMA_MAX_OUTPUT_TOKENS",
         "OLLAMA_CONTEXT_WINDOW",
         "OLLAMA_TEMPERATURE",
+        "OLLAMA_EMBEDDING_MODEL",
+        "OLLAMA_EMBEDDING_TIMEOUT_SECONDS",
         "SUPPORT_TOOL_CALLING_ENABLED",
+        "SUPPORT_RAG_ENABLED",
         "SUPPORT_REQUEST_DEADLINE_SECONDS",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -49,8 +52,50 @@ def test_load_settings_uses_ollama_defaults() -> None:
     assert settings.ollama_temperature == 0.3
 
 
+def test_load_settings_uses_embedding_defaults() -> None:
+    settings = load_settings()
+
+    assert settings.ollama_embedding_model == "qwen3-embedding:0.6b"
+    assert settings.ollama_embedding_timeout_seconds == 60
+
+
+def test_load_settings_embedding_uses_process_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    env_file = Path("settings.env")
+    env_file.write_text(
+        "OLLAMA_EMBEDDING_MODEL=file/embed:tag\nOLLAMA_EMBEDDING_TIMEOUT_SECONDS=15\n",
+        encoding="utf-8",
+    )
+    assert load_settings(env_file).ollama_embedding_model == "file/embed:tag"
+    assert load_settings(env_file).ollama_embedding_timeout_seconds == 15
+
+    monkeypatch.setenv("OLLAMA_EMBEDDING_MODEL", "process/embed:tag")
+    monkeypatch.setenv("OLLAMA_EMBEDDING_TIMEOUT_SECONDS", "0.25")
+
+    settings = load_settings(env_file)
+    assert settings.ollama_embedding_model == "process/embed:tag"
+    assert settings.ollama_embedding_timeout_seconds == 0.25
+    assert settings.ollama_model == "qwen3:4b"
+    assert settings.ollama_timeout_seconds == 60
+
+
+def test_settings_rejects_boolean_embedding_timeout() -> None:
+    with pytest.raises(ValidationError, match="ollama_embedding_timeout_seconds"):
+        Settings(ollama_embedding_timeout_seconds=True)
+
+
 def test_load_settings_disables_tool_calling_by_default() -> None:
     assert load_settings().support_tool_calling_enabled is False
+
+
+def test_rag_is_opt_in_and_independent_of_tool_calling(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert load_settings().support_rag_enabled is False
+    env_file = Path("settings.env")
+    env_file.write_text("SUPPORT_RAG_ENABLED=true\n", encoding="utf-8")
+    settings = load_settings(env_file)
+    assert settings.support_rag_enabled is True
+    assert settings.support_tool_calling_enabled is False
+    monkeypatch.setenv("SUPPORT_RAG_ENABLED", "0")
+    assert load_settings(env_file).support_rag_enabled is False
 
 
 def test_load_settings_uses_default_support_deadline() -> None:
@@ -172,7 +217,16 @@ def test_load_settings_reads_local_file_without_exporting_values() -> None:
         ("OLLAMA_CONTEXT_WINDOW", "0"),
         ("OLLAMA_TEMPERATURE", "nan"),
         ("OLLAMA_TEMPERATURE", "-0.5"),
+        ("OLLAMA_EMBEDDING_MODEL", ""),
+        ("OLLAMA_EMBEDDING_MODEL", "model with spaces"),
+        ("OLLAMA_EMBEDDING_TIMEOUT_SECONDS", "0"),
+        ("OLLAMA_EMBEDDING_TIMEOUT_SECONDS", "-1"),
+        ("OLLAMA_EMBEDDING_TIMEOUT_SECONDS", "inf"),
+        ("OLLAMA_EMBEDDING_TIMEOUT_SECONDS", "nan"),
+        ("OLLAMA_EMBEDDING_TIMEOUT_SECONDS", "true"),
         ("SUPPORT_TOOL_CALLING_ENABLED", "maybe"),
+        ("SUPPORT_RAG_ENABLED", "maybe"),
+        ("SUPPORT_RAG_ENABLED", ""),
         ("SUPPORT_TOOL_CALLING_ENABLED", ""),
         ("SUPPORT_REQUEST_DEADLINE_SECONDS", "0"),
         ("SUPPORT_REQUEST_DEADLINE_SECONDS", "-10"),

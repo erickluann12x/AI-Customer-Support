@@ -52,3 +52,15 @@ class ChatProvider(Protocol):
         *,
         deadline: RequestDeadline | None = None,
     ) -> ChatResponse: ...
+
+
+class StructuredChatProvider(Protocol):
+    """Tool-free chat constrained by a caller-supplied JSON Schema."""
+
+    async def chat(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        response_schema: JsonObject,
+        deadline: RequestDeadline | None = None,
+    ) -> ChatResponse: ...

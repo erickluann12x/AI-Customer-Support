@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 from starlette.types import ASGIApp
 
+from app.dependencies import ApplicationIndex
 from app.request_logging import RequestLoggingMiddleware
 from app.routers.support import router as support_router
 from app.schemas.health import HealthResponse
@@ -17,6 +18,7 @@ app = SupportApplication(
     version="0.1.0",
     telemetry={"tracing": False, "metrics": False, "logs": False, "auto_configure": False},
 )
+app.state.knowledge_index = ApplicationIndex()
 app.include_router(support_router)
 
 

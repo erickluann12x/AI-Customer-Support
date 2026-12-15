@@ -23,7 +23,14 @@ dev = [
 ]
 
 [tool.setuptools]
-packages = ["app", "app.providers", "app.routers", "app.schemas", "app.services", "app.tools"]
+packages = [
+    "app", "app.providers", "app.retrieval", "app.routers", "app.schemas", "app.services",
+    "app.tools", "evals", "knowledge_base",
+]
+
+[tool.setuptools.package-data]
+evals = ["datasets/*.json"]
+knowledge_base = ["*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

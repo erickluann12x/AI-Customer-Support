@@ -23,8 +23,13 @@ class Settings(BaseModel):
     ollama_max_output_tokens: int = Field(default=300, gt=0)
     ollama_context_window: int = Field(default=4096, gt=0)
     ollama_temperature: float = Field(default=0.3, ge=0, allow_inf_nan=False)
+    ollama_embedding_model: str = Field(
+        default="qwen3-embedding:0.6b", min_length=1, pattern=r"^\S+$"
+    )
+    ollama_embedding_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
 
     support_tool_calling_enabled: bool = False
+    support_rag_enabled: bool = False
     support_request_deadline_seconds: float = Field(
         default=DEFAULT_SUPPORT_REQUEST_DEADLINE_SECONDS, gt=0, allow_inf_nan=False
     )
@@ -34,6 +39,13 @@ class Settings(BaseModel):
     def reject_boolean_deadline(cls, value: object) -> object:
         if isinstance(value, bool):
             raise ValueError("Support deadline must be a positive number of seconds.")
+        return value
+
+    @field_validator("ollama_embedding_timeout_seconds", mode="before")
+    @classmethod
+    def reject_boolean_embedding_timeout(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Ollama embedding timeout must be a positive number of seconds.")
         return value
 
     @field_validator("ollama_base_url")

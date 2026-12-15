@@ -13,6 +13,26 @@ from app.tools import registry
 pytestmark = pytest.mark.anyio
 
 
+async def test_schema_is_per_call_and_cannot_be_combined_with_tools() -> None:
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"message": {"content": "{}"}})
+
+    messages = [ChatMessage("user", "Pergunta")]
+    schema: JsonObject = {"type": "object", "additionalProperties": False}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = OllamaProvider(Settings(), client)
+        await provider.chat(messages, response_schema=schema)
+        await provider.chat(messages)
+        with pytest.raises(ValueError):
+            await provider.chat(messages, registry.get_tool_definitions(), response_schema=schema)
+    structured, ordinary = [json.loads(request.content) for request in requests]
+    assert structured == {**ordinary, "format": schema}
+    assert "format" not in ordinary and "tools" not in structured
+
+
 async def test_chat_sends_tool_definitions_and_returns_text() -> None:
     tools = registry.get_tool_definitions()
     settings = Settings(ollama_model="custom:tag")

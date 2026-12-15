@@ -1,6 +1,6 @@
 # AI Customer Support
 
-This project is part of the 100 Days of Software & AI Engineering challenge. The current stage focuses on software engineering foundations. LLMs, tool calling, retrieval-augmented generation (RAG), and AI agents belong to later stages.
+This project is part of the 100 Days of Software & AI Engineering challenge. The backend includes local Ollama generation and embeddings, bounded synthetic order lookup, and optional retrieval-augmented generation (RAG) over fictional policies.
 
 ## Architecture and responsibilities
 
@@ -9,7 +9,8 @@ This project is part of the 100 Days of Software & AI Engineering challenge. The
 - Pydantic schemas define and validate request and response contracts. Keep business rules in services.
 - Services contain business logic. Keep them callable independently of FastAPI requests, responses, and HTTP exceptions.
 - Keep the dependency flow from routers to services. Services must never depend on routers.
-- The current stage excludes databases, repository layers, LLM integrations, and external services.
+- Keep provider integrations behind the existing async contracts. Use loopback Ollama, the bundled synthetic corpus and the in-memory retrieval index. Keep tool authorization and policy retrieval on separate paths.
+- Preserve the shared support deadline, cancellation propagation and allowlisted logging. Keep customer content, generated text, retrieved passages and vectors out of logs.
 
 ## Python and implementation
 
@@ -22,6 +23,7 @@ This project is part of the 100 Days of Software & AI Engineering challenge. The
 
 - Use Pytest to cover new or changed behavior. Test service rules directly and verify API contracts through FastAPI endpoints when HTTP behavior changes. Cover relevant success, validation, and error cases.
 - Keep tests deterministic and independent of external services. Include a regression test when fixing a bug that existing tests do not cover.
+- Run simulated grounded checks with `python -m evals.grounded_runner`. Real local model evaluations require explicit opt-in. Keep historical support and retrieval labels versioned separately.
 - Before reporting completion, run the relevant tests and configured checks, review the diff and Git status, and confirm that the deliverables match the task. For documentation-only work, verify the document and the scope of file changes.
 - Report what was checked and disclose failing or unrun checks, uncertainties, and architectural conflicts.
 

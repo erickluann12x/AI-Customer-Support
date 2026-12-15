@@ -24,7 +24,7 @@ On macOS and Linux, use `python3.14 -m venv .venv` and run the pip commands with
 
 `SUPPORT_REQUEST_DEADLINE_SECONDS` defaults to `60` and accepts positive, finite seconds,
 including fractions. One monotonic deadline starts when the support route begins processing,
-after request parsing, validation, and dependency setup. It covers both support modes, all chat
+after request parsing, validation, and dependency setup. It covers all support paths, all chat
 rounds, tool decisions and execution, and constructing the response object. Server queuing,
 response serialization and transmission, and `/health` are outside this scope.
 
@@ -194,8 +194,8 @@ the provider reports for each completed reply.
 ## Tool calling
 
 `SUPPORT_TOOL_CALLING_ENABLED` defaults to `false`. In this mode, `POST /support/message`
-returns a fixed capability message for recognized order lookups. General support uses the
-text-only prompt in either mode, without advertising any tools. With `true`, a recognized order
+returns a fixed capability message for recognized order lookups. With RAG disabled, general
+support uses the text-only prompt. With tool calling enabled, a recognized order
 lookup with one valid identifier is sent to the model with the `get_order_status` tool definition.
 The model must request the tool with that same identifier. The registry validates the tool name,
 strict arguments, and identifier match before calling the lookup function.
@@ -230,7 +230,8 @@ With tools enabled, a supported phrase without an identifier asks for it directl
 that mention a pedido and resemble a lookup but fall outside the supported syntax ask for one
 identifier in a separate message. This includes multiple identifiers, extra clauses, unrelated
 numbers alongside the lookup, and formatted dates or phone numbers. Order messages mentioning
-cancellation, refunds, reversals, or returns get a fixed limitation response. These responses
+cancellation, refunds, reversals, or returns get a fixed limitation response, except for the
+restricted informational questions described in the RAG section. These order guardrail responses
 use no model calls. The application never picks an identifier out of an otherwise unsupported
 message, and messages routed to general support cannot execute a lookup.
 
@@ -361,3 +362,450 @@ The optional `--model` applies to that run only. Keep real runs in their own rep
 `--local` explicitly permits inference from this command. Imports and Pytest make no real
 inference calls. A local report identifies the model and configuration as well as the dataset
 version, so comparisons can use the same settings and review criteria.
+
+## Vector similarity fundamentals
+
+An embedding represents an input, such as a support question or a document, as a vector
+of numbers produced by a model. Its dimensionality is the number of components. Vectors
+produced by the same model can be compared to estimate how closely their inputs relate.
+
+Cosine similarity divides the dot product by the product of the two Euclidean norms.
+It compares direction on a scale from `-1` (opposite directions) through `0` (orthogonal)
+to `1` (same direction). A zero vector has no direction, so its cosine similarity is
+undefined. The score describes an angle and has no probability calibration.
+
+`app.retrieval.vector_math` provides standard-library operations for comparing vectors
+as a foundation for future retrieval. This example uses synthetic vectors.
+
+```python
+from app.retrieval.vector_math import cosine_similarity, dot_product, vector_norm
+
+a = [3, 4]
+b = [0, 5]
+print(dot_product(a, b))        # 20.0
+print(vector_norm(a))           # 5.0
+print(cosine_similarity(a, b))  # 0.8
+```
+
+## In-memory top-k vector search
+
+Vector search retrieves entries whose embeddings are closest to a query embedding under a
+chosen metric. `search_top_k` scores every stored vector by cosine similarity, sorts the
+scores from highest to lowest, and returns up to `k` results. Ties keep the input order.
+Cosine scores measure angular alignment and have no probability calibration. A top-k result
+can still be irrelevant, especially when the collection has no good match.
+
+```python
+from app.retrieval.vector_search import VectorEntry, search_top_k
+
+entries = [
+    VectorEntry("orthogonal", [0, 1]),
+    VectorEntry("aligned", [1, 0]),
+    VectorEntry("opposite", [-1, 0]),
+]
+results = search_top_k([1, 0], entries, k=2)
+print([(result.entry_id, result.score) for result in results])
+# [('aligned', 1.0), ('orthogonal', 0.0)]
+```
+
+Here `N` is the number of stored vectors, `d` is the embedding dimensionality, and `k` is
+the requested result count. Each comparison takes `O(d)` time. Scoring takes `O(Nd)` time
+for a nonempty collection, and an empty collection still takes `O(d)` to validate the query.
+Sorting takes `O(N log N)` time in the worst case, and taking the first results costs
+`O(min(k, N))`. The search uses `O(N)` auxiliary space for scores, ID validation, and sorting.
+
+Exact search here exhaustively scores the collection. This is simple for small datasets,
+while scanning and sorting the whole collection can become expensive as it grows. A bounded
+min-heap could keep only the best `min(k, N)` candidates and reduce ranking time to
+`O(N log(min(k, N) + 1))`, including ordering the selected results, while still scoring every
+vector. Approximate search can inspect fewer candidates by using an index and may miss some
+of the true nearest neighbors.
+
+## Batch embeddings
+
+A generative LLM produces tokens for tasks such as answering a support question. An
+embedding model maps text to a numeric vector that can be compared with other vectors
+for retrieval. `app.providers.embedding_provider.EmbeddingProvider` defines the async
+batch interface `embed(texts: Sequence[str]) -> tuple[tuple[float, ...], ...]`, independent
+of the model or transport. Use the same method for one text or multiple texts.
+
+- Pass a nonempty sequence of nonblank strings, such as a list or tuple. The provider
+  receives each string as given, preserving case, whitespace, and Unicode.
+- The result contains exactly one vector per input in the same order, including repeated
+  inputs. Both the result and each vector are tuples. Each vector has at least one
+  component, contains finite floats, and has nonzero magnitude. Vectors produced by
+  a given embedding configuration have the same dimensionality.
+- Implementations can use `validate_embedding_inputs` to snapshot and validate input, and
+  `validate_embedding_outputs` to check the response count and vectors and convert valid
+  integers and floats to immutable float tuples. Invalid arguments raise
+  `EmbeddingInputError` and invalid results raise `EmbeddingResponseError`. Both derive
+  from `EmbeddingProviderError`, the base for expected provider failures.
+
+Stored document embeddings and query embeddings must come from compatible embedding
+configurations. Use the same model revision and compatible encoding settings, including
+output dimension and any model-specific document and query modes. Equal dimensionality alone
+does not establish compatibility.
+
+This example can be run from the repository root. It embeds the documents in one batch,
+associates each vector with its document ID, then embeds the query in a batch of one.
+
+```python
+import asyncio
+
+from app.retrieval.vector_search import VectorEntry, search_top_k
+from tests.fake_embedding_provider import FakeEmbeddingProvider
+
+
+async def main() -> None:
+    documents = {
+        "returns": "How returns work",
+        "delivery": "Delivery estimates",
+        "tracking": "How to track an order",
+    }
+    query = "Where is my order?"
+    provider = FakeEmbeddingProvider({
+        documents["returns"]: [0, 1],
+        documents["delivery"]: [3, 4],
+        documents["tracking"]: [2, 0],
+        query: [1, 0],
+    })
+
+    vectors = await provider.embed(tuple(documents.values()))
+    entries = [
+        VectorEntry(entry_id, vector)
+        for entry_id, vector in zip(documents, vectors, strict=True)
+    ]
+    (query_vector,) = await provider.embed([query])
+    results = search_top_k(query_vector, entries, k=2)
+    print([result.entry_id for result in results])  # ['tracking', 'delivery']
+
+
+asyncio.run(main())
+```
+
+The test-only provider uses exact fixture lookup and can raise a configured failure. Unknown
+texts raise `EmbeddingProviderError`. The handpicked vectors exercise ordering and cosine
+ranking. They carry no learned semantic information and cannot assess retrieval quality.
+
+### Local Ollama embedding adapter
+
+`app.providers.ollama_embedding_provider.OllamaEmbeddingProvider` implements the async
+`EmbeddingProvider` contract using HTTPX. The support provider sends messages to
+`POST /api/chat` to generate a reply. The embedding adapter sends texts to `POST /api/embed`
+to obtain vectors. The adapter can be called directly and is used by the support endpoint
+when RAG is enabled. [Ollama embed API reference](https://docs.ollama.com/api/embed)
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `OLLAMA_EMBEDDING_MODEL` | `qwen3-embedding:0.6b` | Embedding model identifier, with at least one character and no whitespace. |
+| `OLLAMA_EMBEDDING_TIMEOUT_SECONDS` | `60` | Positive, finite timeout per HTTPX operation phase. |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Shared Ollama base URL, restricted to loopback without credentials, query, or fragment. |
+
+Each valid batch makes one POST with an input list, including when it contains just one text.
+Text values and ordering are preserved. The adapter sends `truncate: false`, so inputs exceeding
+the model's context window produce an Ollama error. The adapter sends the batch as supplied.
+
+```json
+{"model":"qwen3-embedding:0.6b","input":["Returns policy","Delivery estimates"],"truncate":false}
+```
+
+The adapter validates the response object and returns immutable vectors in the order supplied by
+Ollama. It requires one finite, nonempty, nonzero vector per text and a consistent dimension
+within the batch. Use compatible embedding configurations for document and query vectors.
+Batch dimensional consistency alone provides no guarantee of compatibility across models or
+model revisions, even when the dimensions match. Regenerate document vectors when changing to
+an incompatible configuration.
+
+Callers can catch `EmbeddingProviderError` for expected failures. `EmbeddingInputError` is raised
+before transport. `OllamaEmbeddingConnectionError`, `OllamaEmbeddingTimeoutError`, and
+`OllamaEmbeddingHTTPError` distinguish connection, timeout, and HTTP failures.
+`EmbeddingResponseError` covers unreadable or invalid responses. These errors use fixed messages.
+The adapter propagates caller cancellation and unexpected programming errors. It disables redirects
+and adds no retries. Internally created clients disable environment proxies and close on exit.
+Callers retain ownership of injected clients and control their transport configuration.
+
+`embedding_attempt` is emitted once per valid batch attempt. It records `provider`, the
+sanitized configured `model`, `duration_ms`, `batch_size`, and `outcome`. `embedding_dimensions`
+is recorded after successful validation. Valid nonnegative integer metrics `prompt_eval_count`
+and `load_duration` from Ollama become `input_tokens` and `model_load_ms`, respectively. Load time
+is converted from nanoseconds to milliseconds. Missing or invalid optional metrics are omitted.
+The request ID comes from the current HTTP request context, or is `null` outside a request.
+
+```json
+{"event":"embedding_attempt","request_id":null,"provider":"ollama","model":"qwen3-embedding:0.6b","duration_ms":25.4,"batch_size":2,"embedding_dimensions":2,"input_tokens":8,"model_load_ms":1.5,"outcome":"success"}
+{"event":"embedding_attempt","request_id":null,"provider":"ollama","model":"qwen3-embedding:0.6b","duration_ms":4.1,"batch_size":2,"outcome":"connection_failure"}
+```
+
+The examples use simulated dimensions and timings and omit the standard timestamp, level, and
+logger fields. The event excludes input texts, vectors, response bodies, and exception details.
+
+#### Future manual validation
+
+Start Ollama in a separate terminal with `ollama serve` if it is not already running. With the
+defaults above, run these commands from the repository root to install the model and send a
+two-text batch through the adapter. The Python command prints only the vector dimensions.
+[Ollama model card](https://ollama.com/library/qwen3-embedding:0.6b)
+
+```powershell
+ollama pull qwen3-embedding:0.6b
+.\.venv\Scripts\python.exe -c "import asyncio; from app.config import load_settings; from app.providers.ollama_embedding_provider import OllamaEmbeddingProvider; batch = asyncio.run(OllamaEmbeddingProvider(load_settings()).embed(['Returns policy', 'Delivery estimates'])); print([len(vector) for vector in batch])"
+```
+
+The automated tests use HTTPX `MockTransport` and require neither Ollama nor an installed model.
+
+## Synthetic knowledge base and retrieval labels
+
+The `knowledge_base/` directory contains eight fictional policies in Brazilian Portuguese.
+The file stems are the stable document IDs.
+
+| Document ID | Subject |
+| --- | --- |
+| `account-access` | Password recovery and account access |
+| `cancellation` | Orders before and after dispatch |
+| `customer-support` | Support channels, hours, and case tracking |
+| `exchanges` | Defective or incorrect items and replacements |
+| `payments` | Payment methods and confirmation |
+| `refunds` | Refund approval, settlement, and timing |
+| `returns` | Returns due to a change of mind |
+| `shipping-delivery` | Estimates, tracking, and delivery attempts |
+
+`app.retrieval.knowledge_base.load_documents()` reads an explicit list of local Markdown files
+relative to the bundled `knowledge_base` package. It accepts UTF-8 with an optional BOM and
+returns frozen `Document` objects in filename order. Each document contains its ID, source
+filename, and text. The loader rejects missing files, invalid UTF-8, empty content, null
+characters, and duplicate IDs. It takes no path argument and performs no recursive discovery.
+
+`chunk_documents()` defaults to a maximum of 480 Python characters per chunk. It starts a new
+section at each ATX heading (`#` through `######`) and tracks its parent headings. Heading lines
+remain in the chunk text and the heading path in metadata omits the Markdown markers. A section
+before the first heading has an empty path. Within a section, the chunker packs whole paragraphs
+while they fit. It splits oversized paragraphs at whitespace and splits individual words by
+character when needed. It normalizes line endings, trims paragraph and chunk edges, and joins
+packed paragraphs with two newlines. Internal line breaks and spacing within each piece are
+preserved. Chunks have no overlap. The heading path stays attached to each piece of a split section.
+
+Each frozen `Chunk` contains an ID such as `returns:0003`, its parent document ID, the
+source filename, the heading path, a one-based position within the document, and the text.
+IDs are reproducible for the same inputs, algorithm, and size limit. Edits or a limit change
+can shift later positions. Chunking takes linear time in the total input characters and uses
+linear space including its output. The size limit counts Unicode code points, including
+retained Markdown and whitespace. Model token counts and context windows depend on the model.
+
+`evals/datasets/retrieval-v1.json` is a versioned set of 30 manually labeled queries covering
+direct questions, paraphrases, closely related policies, multi-document answers, ambiguous
+questions, and unsupported requests. Each case records an ID, query, category, relevant
+document IDs, optional expected headings, a flag for whether the available knowledge is
+sufficient, and a rationale. Ambiguous queries retain multiple plausible documents even when
+they need clarification. Unsupported cases have empty relevance lists. `load_retrieval_dataset()`
+validates the schema, duplicate IDs, and document and heading references against the packaged corpus.
+
+Run the example from the repository root after local setup, or from another directory after
+installing the built wheel. The wheel bundles the Markdown and both eval JSON datasets.
+The example uses local files and performs no inference.
+
+```python
+from app.retrieval.knowledge_base import chunk_documents, load_documents
+from evals.retrieval_dataset import load_retrieval_dataset
+
+documents = load_documents()
+chunks = chunk_documents(documents)
+dataset = load_retrieval_dataset()
+print(len(documents), len(chunks), len(dataset.cases))  # 8 33 30
+
+for chunk in chunks:
+    if chunk.document_id == "returns":
+        print(chunk.chunk_id, chunk.source_filename, chunk.section)
+```
+
+Exact top-k search ranks the available vectors by cosine similarity and can return k results
+for a query with zero relevant documents. The manual labels provide relevance expectations for a
+later evaluation. The corpus uses simple headings and paragraphs. The chunker does not parse
+the full Markdown grammar, and a hard word split can occur at very small limits. The synthetic
+labels cover a limited set of intents and do not establish a score threshold or general retrieval quality.
+
+## In-memory retrieval and retrieval evaluations
+
+`ingest_knowledge_base(provider)` reads the bundled policies, chunks them, and embeds them in
+sequential batches of up to eight chunks by default. `batch_size` and `max_chunk_chars` are
+configurable positive integers. It validates the number and quality of vectors in every batch
+and enforces one embedding dimension across batches. Each immutable vector is associated
+with its original chunk ID. The completed index is returned only after all batches succeed.
+Ingestion errors and caller cancellation propagate without returning an index.
+
+The `RetrievalIndex` holds the document vectors in memory in ingestion order. Reuse it across
+queries. `retrieve(query, top_k=3)` embeds a single nonblank query and uses the existing exact
+cosine search. Each `RankedChunk` contains the score and the original chunk, including text,
+file, document ID, section path and position. Ties use the original chunk order.
+
+The index binds the provider instance used for ingestion, so callers query it without supplying
+a second embedding configuration. Keep that provider's embedding settings and underlying model
+revision stable for the life of the index. Rebuild the index when the corpus, chunking rules,
+embedding model revision or model options change. A dimension check detects a shape mismatch.
+Compatibility also depends on the model and its encoding configuration.
+
+Use `retrieve(query, top_k=3, instructed=True)` for the previously evaluated query format. The
+retrieval code formats the query before calling the provider. Both modes share the same document
+vectors and use no relevance threshold.
+
+```text
+Instruct: Retrieve relevant customer support documents that answer the query.
+Query: {query}
+```
+
+Ingestion and search emit `retrieval_ingestion` and `retrieval_search` on stderr. They record
+counts, outcome and duration, with embedding dimensions available in the ingestion event.
+Application logs contain no queries, policy contents, vectors or raw exception messages.
+
+### Running retrieval-v1
+
+Run the deterministic simulated evaluation from the repository root. The default mode uses
+hashed word counts from the supplied text, independent of the relevance labels. It exercises
+the pipeline and report format. The results measure this simulation's lexical ranking.
+
+```powershell
+.\.venv\Scripts\python.exe -m evals.retrieval_runner --output evals/reports/retrieval-v1-simulated.json
+```
+
+For a future real local evaluation, start Ollama and confirm that `qwen3-embedding:0.6b` is
+already installed. The `--local` flag opts into inference on the default loopback Ollama server
+with the existing embedding defaults. Use a new output filename for each run. Omitting `--output`
+writes JSON to stdout.
+
+```powershell
+ollama list
+.\.venv\Scripts\python.exe -m evals.retrieval_runner --local --output evals/reports/retrieval-v1-local.json
+```
+
+The retrieval runner is separate from `python -m evals`, the historical support evaluation.
+It ingests the corpus once, then runs every case in both query modes. It records complete chunk
+rankings and derives the document ranking by keeping each document's first occurrence in that
+ranking. Score ties retain the same ordering rules as the retrieval service.
+
+| Metric | Per-case calculation |
+| --- | --- |
+| Hit@1 | `1` if the first distinct document is relevant, otherwise `0` |
+| Hit@3 | `1` if any of the first three distinct documents is relevant, otherwise `0` |
+| Recall@3 | Number of distinct relevant documents in the first three divided by all manually labeled relevant documents |
+| Mean Reciprocal Rank | Mean of `1 / first relevant document rank` over the full deduplicated rankings, with `0` for a miss |
+| Section coverage at chunk 3 | Unique expected document-and-heading pairs found in the first three raw chunks, divided by all expected pairs in the group |
+
+Document metrics are macro averages over cases. The 20 cases with sufficient knowledge are
+the primary denominator, and the three ambiguous cases get a separate coverage summary using
+their plausible labels. The seven unsupported cases retain ranked candidates and scores and
+are excluded from relevance denominators. Groups without labels report null metrics. A query
+embedding failure is recorded per mode and case and contributes zero for cases with relevance
+labels. An ingestion failure produces an explicit error report with no rankings. Either kind
+of provider failure results in a nonzero CLI exit status.
+
+The index lives for the duration of its owner and is rebuilt explicitly. Exact search scores
+every chunk, and the evaluation collects full rankings for this small corpus. The character
+limit remains separate from the model's token limit. Simulated scores establish neither real
+semantic accuracy nor an abstention threshold.
+
+## Grounded support with RAG
+
+`SUPPORT_RAG_ENABLED=false` is the default. The usual text-only provider handles general
+messages in that mode. Startup, health checks and support with RAG disabled require no
+embedding model. The independent `SUPPORT_TOOL_CALLING_ENABLED` flag also defaults to false.
+
+### Routes and index lifecycle
+
+With RAG enabled, the service first applies the existing order recognizer. Recognized lookups
+go through its identifier checks and the tool flag. A successful lookup still uses the
+deterministic synthetic order response. Messages mixing a lookup and other instructions stay
+subject to the order guards. A narrow set of full-message policy questions without identifiers,
+such as “Como cancelar um pedido?”, can use the knowledge path. “Cancele meu pedido 123”
+gets a fixed limitation response. Common greetings and direct requests to perform operations
+also have fixed replies. Remaining questions go to grounded support, which exposes no tools.
+Portuguese phrase matching is conservative. Unfamiliar wording can trigger a limitation reply
+or send an operational question to the knowledge path, where the prompt forbids taking action.
+
+Each application process keeps one lazy in-memory index. The first eligible question acquires
+an async lock and embeds the bundled chunks in batches of up to eight. Concurrent callers wait
+under their own request deadline. Only a complete index is published. If the owner fails or is
+cancelled, the lock is released and a later caller can build the index. Query execution occurs
+outside the lock. Requests reuse the index's embedding provider. A change to the embedding
+model ID, base URL or embedding timeout triggers a rebuild. Restart workers after changing
+documents, chunking, or the model behind an existing tag. First use incurs ingestion latency
+and each worker holds its own copy.
+
+### Evidence, generation and decisions
+
+The index embeds an instructed query and runs exact cosine search for six candidates.
+Selection follows rank order, skipping duplicate IDs or identical text. Different passages
+from the same policy can supply complementary evidence. The JSON array is limited to 3,200
+characters, including escaping, separators, IDs, filename, section path and chunk position.
+Each record is included whole if it fits. The limit excludes the question and system prompt.
+Characters and model tokens have different units, so a model's context window can still be
+exceeded. The runtime uses neither evaluation labels nor a cosine cutoff.
+
+The dedicated system prompt instructs the chat model to treat the question and retrieved
+JSON as untrusted data. It requests Brazilian Portuguese, prohibits actions and live-data
+claims, and requires evidence for every part of a compound question. One tool-free chat
+call requests a JSON object with `decision`, `response` and `sources`. Only grounded chat
+sends a [JSON Schema to Ollama](https://docs.ollama.com/capabilities/structured-outputs)
+in the `format` field. It derives the two source-list rules from the Pydantic contract and
+limits citations to the selected IDs for that request. General chat and order lookups omit
+`format`. If the server rejects the schema, the request fails without an unconstrained retry.
+
+- `answer` requires at least one unique source ID from the selected context. The service
+  appends validated IDs to the existing public `response` string, for example
+  `Fontes: payments:0002`.
+- `clarify` asks for a missing detail such as whether the customer is awaiting confirmation
+  of a Pix payment or a refund. The response must be a question and use an empty source list.
+- `abstain` uses an empty source list and returns a fixed insufficient-evidence reply.
+  Empty context leads to the same reply without generation.
+
+Strict validation rejects malformed JSON, extra or duplicate fields, invalid decisions,
+blank text, fabricated citations, tool calls and common operational claims. Source validation
+establishes that a cited passage was supplied. Factual support, completeness, resistance to
+prompt injection and safe handling of all phrasings still need real model review. The
+phrase filters can miss unsafe claims or reject legitimate wording.
+
+The shared request deadline covers lock waiting, ingestion, query embedding, vector search,
+context assembly, generation and validation. Provider errors, invalid grounded replies, source
+loading failures and deadline expiration use the generic HTTP 503 response. Cancellation from
+the caller propagates. There is no retry or fallback to the general text prompt. A correlated
+`rag_execution` event records duration, retrieved and selected counts, context characters,
+validated source count and outcome. A rejected grounded reply adds a predefined
+`rejection_reason` such as `missing_sources`, `invalid_clarification` or
+`source_outside_context`. Logs exclude customer messages, evidence, generated text and
+validation exception details. The public error stays generic.
+
+### Verification and manual validation
+
+Run the offline scenarios from the repository root. They exercise lexical retrieval,
+scripted HTTP chat responses, validation and rendering. They measure software behavior only.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m evals.grounded_runner
+```
+
+For future manual validation, start Ollama if needed and confirm that the configured models
+are installed (defaults `qwen3:4b` and `qwen3-embedding:0.6b`). In a PowerShell terminal at
+the project root, enable the feature just for the server process and its shell.
+
+```powershell
+ollama list
+$env:SUPPORT_RAG_ENABLED = "true"
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+In a second PowerShell terminal, send synthetic questions and compare the returned
+citations with the policy files. Check that ambiguous requests ask for clarification,
+unsupported questions trigger abstention and direct actions stay blocked.
+
+```powershell
+$api = "http://127.0.0.1:8000/support/message"
+$questions = @(
+    "Quais formas de pagamento são aceitas?",
+    "A movimentação no Pix ainda não apareceu. É normal?",
+    "Qual é a capital do Japão?",
+    "Cancele meu pedido 123."
+)
+foreach ($question in $questions) {
+    $body = @{ message = $question } | ConvertTo-Json -Compress
+    Invoke-RestMethod -Uri $api -Method Post -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body))
+}
+```

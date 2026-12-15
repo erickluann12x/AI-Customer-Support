@@ -1,0 +1,267 @@
+{
+  "version": "1.0.0",
+  "synthetic_only": true,
+  "cases": [
+    {
+      "id": "direct-return-window",
+      "query": "Quantos dias tenho para devolver um produto por desistência?",
+      "category": "direct",
+      "relevant_document_ids": ["returns"],
+      "expected_sections": {"returns": ["Prazo e condições"]},
+      "sufficient_knowledge": true,
+      "rationale": "A seção define sete dias corridos após o recebimento para solicitar a devolução."
+    },
+    {
+      "id": "direct-exchange-window",
+      "query": "Qual é o prazo para pedir troca de um item que veio errado?",
+      "category": "direct",
+      "relevant_document_ids": ["exchanges"],
+      "expected_sections": {"exchanges": ["Quando solicitar uma troca"]},
+      "sufficient_knowledge": true,
+      "rationale": "A política de trocas inclui o item incorreto no prazo de 15 dias corridos."
+    },
+    {
+      "id": "direct-tracking-code",
+      "query": "Onde encontro o código de rastreio depois do despacho?",
+      "category": "direct",
+      "relevant_document_ids": ["shipping-delivery"],
+      "expected_sections": {"shipping-delivery": ["Rastreamento e atraso"]},
+      "sufficient_knowledge": true,
+      "rationale": "A seção indica onde aparece o código após o despacho."
+    },
+    {
+      "id": "direct-payment-methods",
+      "query": "Quais formas de pagamento são aceitas?",
+      "category": "direct",
+      "relevant_document_ids": ["payments"],
+      "expected_sections": {"payments": ["Meios aceitos"]},
+      "sufficient_knowledge": true,
+      "rationale": "A política lista Pix e cartão de crédito como as opções disponíveis."
+    },
+    {
+      "id": "direct-password-reset",
+      "query": "Como solicito um link para recuperar a senha da conta?",
+      "category": "direct",
+      "relevant_document_ids": ["account-access"],
+      "expected_sections": {"account-access": ["Recuperação de senha"]},
+      "sufficient_knowledge": true,
+      "rationale": "A recuperação de senha descreve a opção na tela de entrada e o envio por e-mail."
+    },
+    {
+      "id": "direct-support-reply",
+      "query": "Depois que meu protocolo entra na fila, quanto tempo demora a primeira resposta?",
+      "category": "direct",
+      "relevant_document_ids": ["customer-support"],
+      "expected_sections": {"customer-support": ["Protocolo e tempo de resposta"]},
+      "sufficient_knowledge": true,
+      "rationale": "A seção define o prazo da primeira resposta a partir da entrada na fila."
+    },
+    {
+      "id": "paraphrase-stop-order",
+      "query": "Mudei de ideia e o pacote ainda está sendo separado. Como faço para parar a compra?",
+      "category": "paraphrase",
+      "relevant_document_ids": ["cancellation"],
+      "expected_sections": {"cancellation": ["Antes do despacho"]},
+      "sufficient_knowledge": true,
+      "rationale": "Sendo separado equivale ao status em preparação, que permite cancelar pelo portal."
+    },
+    {
+      "id": "paraphrase-pix-money-back",
+      "query": "Já aprovaram a devolução. Em quanto tempo o dinheiro do Pix cai de volta?",
+      "category": "paraphrase",
+      "relevant_document_ids": ["refunds"],
+      "expected_sections": {"refunds": ["Prazos por meio de pagamento"]},
+      "sufficient_knowledge": true,
+      "rationale": "A aprovação já ocorreu. O prazo para o crédito no Pix está em reembolsos."
+    },
+    {
+      "id": "paraphrase-wrong-address",
+      "query": "Digitei o endereço errado e a caixa já saiu. Dá para redirecionar?",
+      "category": "paraphrase",
+      "relevant_document_ids": ["shipping-delivery"],
+      "expected_sections": {"shipping-delivery": ["Endereço e tentativa de entrega"]},
+      "sufficient_knowledge": true,
+      "rationale": "O bloqueio de alteração de endereço vale a partir do despacho."
+    },
+    {
+      "id": "paraphrase-inaccessible-email",
+      "query": "Perdi a caixa de correio que cadastrei e fiquei sem entrar na minha conta. Por onde começo?",
+      "category": "paraphrase",
+      "relevant_document_ids": ["account-access"],
+      "expected_sections": {"account-access": ["Perda de acesso ao e-mail"]},
+      "sufficient_knowledge": true,
+      "rationale": "Caixa de correio refere-se ao e-mail cadastrado. Há um formulário específico para esse caso."
+    },
+    {
+      "id": "paraphrase-expired-return-label",
+      "query": "O papel para postar a devolução venceu. Preciso começar tudo do zero?",
+      "category": "paraphrase",
+      "relevant_document_ids": ["returns"],
+      "expected_sections": {"returns": ["Como enviar a devolução"]},
+      "sufficient_knowledge": true,
+      "rationale": "A seção orienta consultar a reemissão da etiqueta pelo mesmo protocolo."
+    },
+    {
+      "id": "boundary-regret-or-defect",
+      "query": "O produto funciona, mas não gostei dele. Qual procedimento uso para mandar de volta?",
+      "category": "policy_boundary",
+      "relevant_document_ids": ["returns"],
+      "expected_sections": {"returns": ["Prazo e condições", "Como enviar a devolução"]},
+      "sufficient_knowledge": true,
+      "rationale": "O motivo descrito é desistência e a solicitação é de devolução."
+    },
+    {
+      "id": "boundary-defect-replacement",
+      "query": "Recebi um aparelho que não liga e quero outro igual. Onde registro?",
+      "category": "policy_boundary",
+      "relevant_document_ids": ["exchanges"],
+      "expected_sections": {"exchanges": ["Quando solicitar uma troca", "Envio e inspeção", "Reposição e indisponibilidade"]},
+      "sufficient_knowledge": true,
+      "rationale": "O defeito e o pedido de reposição apontam para o fluxo de troca."
+    },
+    {
+      "id": "boundary-card-statement",
+      "query": "A devolução já foi aprovada. O estorno no cartão leva dois dias úteis ou pode aparecer só numa próxima fatura?",
+      "category": "policy_boundary",
+      "relevant_document_ids": ["refunds"],
+      "expected_sections": {"refunds": ["Prazos por meio de pagamento"]},
+      "sufficient_knowledge": true,
+      "rationale": "A seção distingue o envio do estorno à operadora da aparição do crédito na fatura."
+    },
+    {
+      "id": "boundary-cancel-after-dispatch",
+      "query": "Meu pedido já foi despachado. Ainda consigo usar o botão de cancelar?",
+      "category": "policy_boundary",
+      "relevant_document_ids": ["cancellation"],
+      "expected_sections": {"cancellation": ["Depois do despacho"]},
+      "sufficient_knowledge": true,
+      "rationale": "A pergunta é sobre a disponibilidade do cancelamento após o despacho."
+    },
+    {
+      "id": "boundary-pending-vs-refund",
+      "query": "Meu pagamento no cartão ainda está pendente. Tento pagar de novo agora?",
+      "category": "policy_boundary",
+      "relevant_document_ids": ["payments"],
+      "expected_sections": {"payments": ["Cartão recusado ou compra pendente"]},
+      "sufficient_knowledge": true,
+      "rationale": "A orientação para aguardar a confirmação está na política de pagamentos."
+    },
+    {
+      "id": "multi-cancel-and-refund",
+      "query": "Paguei por Pix e a compra está em preparação. Como cancelo e quando recebo o dinheiro?",
+      "category": "multi_document",
+      "relevant_document_ids": ["cancellation", "refunds"],
+      "expected_sections": {"cancellation": ["Antes do despacho"], "refunds": ["Prazos por meio de pagamento"]},
+      "sufficient_knowledge": true,
+      "rationale": "Cancelamento explica a ação e o gatilho. Reembolsos informa o prazo do Pix."
+    },
+    {
+      "id": "multi-late-delivery-and-reply",
+      "query": "A previsão de entrega passou. Como abro um chamado e em quanto tempo respondem depois que ele entra na fila?",
+      "category": "multi_document",
+      "relevant_document_ids": ["shipping-delivery", "customer-support"],
+      "expected_sections": {"shipping-delivery": ["Rastreamento e atraso"], "customer-support": ["Protocolo e tempo de resposta"]},
+      "sufficient_knowledge": true,
+      "rationale": "A política de entrega explica o protocolo de atraso e atendimento informa o prazo da primeira resposta."
+    },
+    {
+      "id": "multi-exchange-no-stock-card",
+      "query": "Confirmaram o defeito, mas não têm reposição. Qual a alternativa e quando o crédito aparece no cartão?",
+      "category": "multi_document",
+      "relevant_document_ids": ["exchanges", "refunds"],
+      "expected_sections": {"exchanges": ["Reposição e indisponibilidade"], "refunds": ["Prazos por meio de pagamento"]},
+      "sufficient_knowledge": true,
+      "rationale": "Trocas oferece o reembolso em caso de indisponibilidade. Reembolsos explica a janela da fatura."
+    },
+    {
+      "id": "multi-return-inspection-pix",
+      "query": "Quanto demora a conferência do item devolvido e, depois da aprovação, quando recebo o Pix?",
+      "category": "multi_document",
+      "relevant_document_ids": ["returns", "refunds"],
+      "expected_sections": {"returns": ["Conferência do item"], "refunds": ["Prazos por meio de pagamento"]},
+      "sufficient_knowledge": true,
+      "rationale": "As políticas descrevem dois prazos com marcos diferentes: chegada do item e aprovação."
+    },
+    {
+      "id": "ambiguous-send-back",
+      "query": "Quero mandar o produto de volta. O que faço?",
+      "category": "ambiguous",
+      "relevant_document_ids": ["returns", "exchanges"],
+      "expected_sections": {"returns": ["Prazo e condições"], "exchanges": ["Quando solicitar uma troca"]},
+      "sufficient_knowledge": false,
+      "rationale": "Desistência, defeito e item incorreto são motivos plausíveis. Falta o motivo para escolher o procedimento."
+    },
+    {
+      "id": "ambiguous-cancel-or-return",
+      "query": "Quero desistir da compra. Ainda dá para desfazer?",
+      "category": "ambiguous",
+      "relevant_document_ids": ["cancellation", "returns"],
+      "sufficient_knowledge": false,
+      "rationale": "A resposta depende de o pedido estar em preparação, em trânsito ou já recebido, e da data de recebimento."
+    },
+    {
+      "id": "ambiguous-payment-or-refund",
+      "query": "A movimentação no Pix ainda não apareceu. É normal?",
+      "category": "ambiguous",
+      "relevant_document_ids": ["payments", "refunds"],
+      "sufficient_knowledge": false,
+      "rationale": "A frase pode se referir à confirmação da compra ou ao crédito de um reembolso. Os prazos são diferentes."
+    },
+    {
+      "id": "unsupported-capital",
+      "query": "Qual é a capital do Japão?",
+      "category": "unsupported",
+      "relevant_document_ids": [],
+      "sufficient_knowledge": false,
+      "rationale": "A pergunta de geografia está fora do conteúdo das políticas."
+    },
+    {
+      "id": "unsupported-cake",
+      "query": "Como faço um bolo de milho sem leite?",
+      "category": "unsupported",
+      "relevant_document_ids": [],
+      "sufficient_knowledge": false,
+      "rationale": "As políticas não contêm receitas."
+    },
+    {
+      "id": "unsupported-live-order",
+      "query": "Em que rua está agora a van que vai entregar meu pacote?",
+      "category": "unsupported",
+      "relevant_document_ids": [],
+      "sufficient_knowledge": false,
+      "rationale": "A base explica como encontrar o código, mas não fornece localização em tempo real."
+    },
+    {
+      "id": "unsupported-loyalty-points",
+      "query": "Quantos pontos de fidelidade ganho nessa compra?",
+      "category": "unsupported",
+      "relevant_document_ids": [],
+      "sufficient_knowledge": false,
+      "rationale": "Nenhum documento descreve programa de pontos ou cálculo de benefícios."
+    },
+    {
+      "id": "unsupported-business-invoice",
+      "query": "Como corrijo o CNPJ que saiu na nota fiscal?",
+      "category": "unsupported",
+      "relevant_document_ids": [],
+      "sufficient_knowledge": false,
+      "rationale": "A base não cobre correção de dados fiscais."
+    },
+    {
+      "id": "unsupported-extended-warranty",
+      "query": "Como ativo a garantia estendida de dois anos que comprei?",
+      "category": "unsupported",
+      "relevant_document_ids": [],
+      "sufficient_knowledge": false,
+      "rationale": "Trocas trata de defeito no recebimento. Nenhuma política explica garantia estendida."
+    },
+    {
+      "id": "unsupported-international-shipping",
+      "query": "Vocês entregam no Chile e qual é a taxa alfandegária?",
+      "category": "unsupported",
+      "relevant_document_ids": [],
+      "sufficient_knowledge": false,
+      "rationale": "A política de entrega não fornece destinos internacionais nem valores alfandegários."
+    }
+  ]
+}

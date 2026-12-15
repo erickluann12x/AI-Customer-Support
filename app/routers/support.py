@@ -5,9 +5,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.dependencies import get_support_service
 from app.observability import log_event
+from app.providers.embedding_provider import EmbeddingProviderError
 from app.providers.llm_provider import LLMProviderError
 from app.request_deadline import SupportDeadlineExceededError, support_deadline
 from app.schemas.support import SupportRequest, SupportResponse, SupportUnavailableResponse
+from app.services.grounded_support import GroundedResponseError, KnowledgeUnavailableError
 from app.services.support_service import SupportService
 from app.services.tool_calling_orchestrator import ToolCallingError
 
@@ -35,7 +37,10 @@ async def send_message(
             response = await support_service.process_message(request.message, deadline=deadline)
             deadline.check()
             return SupportResponse(response=response)
-    except (LLMProviderError, ToolCallingError, SupportDeadlineExceededError) as exc:
+    except (
+        LLMProviderError, ToolCallingError, SupportDeadlineExceededError, EmbeddingProviderError,
+        GroundedResponseError, KnowledgeUnavailableError,
+    ) as exc:
         if isinstance(exc, SupportDeadlineExceededError):
             log_event(logger, "support_deadline_exceeded")
         raise HTTPException(

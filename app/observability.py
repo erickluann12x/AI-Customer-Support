@@ -17,6 +17,15 @@ _EVENT_FIELDS = {
     "inference_attempt": (
         "provider", "model", "state", "outcome", "duration_ms", "http_duration_ms", "remaining_ms",
     ),
+    "embedding_attempt": ("provider", "model", "outcome", "duration_ms", "batch_size"),
+    "retrieval_ingestion": (
+        "document_count", "chunk_count", "embedding_batch_count", "embedding_dimensions",
+        "duration_ms", "outcome",
+    ),
+    "retrieval_search": ("requested_count", "returned_count", "duration_ms", "outcome"),
+    "rag_execution": (
+        "duration_ms", "retrieved_count", "selected_count", "context_chars", "source_count", "outcome",
+    ),
     "tool_attempt": ("tool", "outcome", "duration_ms"),
     "agent_execution": (
         "chat_calls", "tool_attempts_charged", "tool_attempts_processed", "tool_attempts_blocked",
@@ -25,6 +34,8 @@ _EVENT_FIELDS = {
     "support_deadline_exceeded": (),
 }
 _OPTIONAL_EVENT_FIELDS = {
+    "rag_execution": ("rejection_reason",),
+    "embedding_attempt": ("embedding_dimensions", "input_tokens", "model_load_ms"),
     "inference_attempt": (
         "input_tokens", "output_tokens", "model_load_ms", "prompt_eval_ms", "generation_ms",
         "ollama_total_ms", "output_tokens_per_second", "done_reason",
