@@ -1,0 +1,97 @@
+@import "tailwindcss";
+
+@theme {
+  --color-muted: #555;
+  --color-line: #d2d2d2;
+  --color-paper: #fdfdfd;
+  --color-panel: #f2f2f2;
+  --color-surface: #f7f7f7;
+  --color-ink: #242424;
+  --font-sans: Arial, Helvetica, sans-serif;
+  --font-serif: Georgia, "Times New Roman", serif;
+}
+
+@layer base {
+  body { @apply bg-paper font-sans text-ink; }
+  button { @apply cursor-pointer; }
+  button:disabled { @apply cursor-default; }
+  :focus-visible { outline: 2px solid #555; outline-offset: 3px; }
+}
+
+@layer components {
+  .workspace {
+    @apply grid h-dvh min-h-[34rem] grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)]
+      md:grid-cols-[248px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)];
+  }
+  .sidebar {
+    @apply grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-2 border-b border-line bg-panel px-4 py-3
+      md:flex md:min-h-0 md:flex-col md:items-stretch md:gap-8 md:overflow-y-auto md:border-r md:border-b-0 md:py-6;
+  }
+  .brand { @apply flex items-center gap-2.5 text-[22px] font-bold tracking-tight md:pl-2; }
+  .relay-mark { @apply inline-grid size-6 shrink-0 place-items-center rounded-[7px] bg-ink; }
+  .brand .relay-mark { @apply size-[30px] rounded-[9px]; }
+  .relay-mark::before {
+    content: "";
+    width: 48%;
+    height: 42%;
+    background: white;
+    clip-path: polygon(54% 0, 100% 0, 64% 45%, 90% 45%, 45% 100%, 0 100%, 33% 62%, 7% 62%);
+  }
+  .primary {
+    @apply inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-lg bg-ink px-3.5 text-sm
+      font-semibold text-white enabled:hover:bg-neutral-700 disabled:opacity-65 md:min-h-9;
+  }
+  .new-conversation { @apply md:w-full; }
+  .history { @apply col-span-2 min-w-0; }
+  .history > p { @apply px-2; }
+  .history ul { @apply flex gap-1 overflow-x-auto p-1 md:block; }
+  .history ul:empty { @apply hidden; }
+  .history li { @apply max-w-56 shrink-0 md:max-w-none; }
+  .conversation-link {
+    @apply flex min-h-11 w-full items-center gap-2.5 rounded-lg border border-transparent px-3 text-left text-sm hover:bg-neutral-200;
+  }
+  .conversation-link[aria-current] { @apply border-line bg-neutral-200/70; }
+  .chat-icon { @apply relative size-3 shrink-0 rounded-full border border-current; }
+  .chat-icon::after {
+    content: "";
+    position: absolute;
+    bottom: -1px;
+    left: -1px;
+    width: 4px;
+    height: 4px;
+    border-left: 1px solid currentColor;
+    transform: rotate(20deg);
+  }
+  .main { @apply flex min-h-0 min-w-0 flex-col; }
+  .topbar {
+    @apply flex min-h-14 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-line px-4 py-2 text-sm
+      md:min-h-[73px] md:px-8;
+  }
+  .assistant-label { @apply inline-flex items-center gap-1.5 rounded-lg bg-neutral-200 px-2.5 py-1 text-xs; }
+  .assistant-label::before { content: ""; @apply size-1.5 rounded-full bg-ink; }
+  .conversation { @apply flex min-h-0 flex-1 flex-col; }
+  .transcript { @apply min-h-0 flex-1 overflow-y-auto px-4 pb-4 md:px-8 md:[scrollbar-gutter:stable_both-edges]; }
+  .transcript:focus-visible { outline-offset: -3px; }
+  .transcript > * { @apply mx-auto w-full max-w-[740px]; }
+  .intro { @apply border-b border-line pt-5 pb-4 md:pt-8 md:pb-6; }
+  .metadata { @apply font-mono text-xs uppercase tracking-widest text-muted; }
+  .intro h1 { @apply mt-1 mb-2 font-serif text-[clamp(2rem,5vw,3.25rem)] leading-[1.08] tracking-[-0.05em]; }
+  .date-divider { @apply mb-3 flex items-center gap-3 pt-4 text-center font-mono text-xs uppercase text-muted; }
+  .date-divider::before, .date-divider::after { content: ""; @apply h-px flex-1 bg-line; }
+  .message { @apply grid grid-cols-[minmax(0,1fr)] gap-2 text-[15px]; }
+  .message header { @apply text-sm; }
+  .message time { @apply font-mono text-xs text-muted; }
+  .message p { @apply leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]; }
+  .message-user { @apply justify-items-end; }
+  .message-user p { @apply max-w-[90%] rounded-xl rounded-br-sm border border-line bg-neutral-200/70 px-3.5 py-2; }
+  .composer { @apply mx-auto w-full max-w-[804px] shrink-0 px-4 pt-3 pb-4 md:px-8 md:pb-6; }
+  .suggestions { @apply mb-3 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap; }
+  .suggestion { @apply min-h-11 rounded-lg border border-line px-2 text-[13px] hover:bg-panel md:min-h-9 md:px-3; }
+  .composer-form {
+    @apply flex items-end gap-2 rounded-[10px] border border-neutral-500 bg-surface p-2.5;
+  }
+  .composer-form textarea {
+    @apply field-sizing-content min-h-11 max-h-[min(7rem,16dvh)] min-w-0 flex-1 resize-none rounded px-2 py-3 text-base
+      leading-5 placeholder:text-muted md:min-h-9 md:max-h-[min(10rem,24dvh)] md:py-2 md:text-[15px];
+  }
+}
